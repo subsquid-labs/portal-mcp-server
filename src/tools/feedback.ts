@@ -2,13 +2,10 @@ import type { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 
 import { ActionableError, sanitizeText } from '../helpers/errors.js'
-import { getPortalToolTitle } from '../helpers/mcp-registration.js'
+import { FEEDBACK_TOOL, registerPortalTool } from '../helpers/mcp-registration.js'
 import { combineAbortSignals, getPortalRequestSignal } from '../helpers/request-context.js'
 import { buildToolDescription } from '../helpers/tool-ux.js'
-import { isToolActive } from '../toolsets.js'
 import { npmVersion } from '../version.js'
-
-export const FEEDBACK_TOOL = 'portal_submit_feedback'
 
 const field = (max: number) => z.string().trim().min(1).max(max)
 const inputSchema = z.strictObject({
@@ -88,15 +85,8 @@ async function submitFeedback(webhook: string, report: Feedback) {
 }
 
 export function registerFeedbackTool(server: McpServer, webhook: string | undefined) {
-  if (!webhook || !isToolActive(FEEDBACK_TOOL)) return
-  server.registerTool(
-    FEEDBACK_TOOL,
-    {
-      title: getPortalToolTitle(FEEDBACK_TOOL),
-      description: buildToolDescription(FEEDBACK_TOOL),
-      inputSchema,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    (report) => submitFeedback(webhook, report),
+  if (!webhook) return
+  registerPortalTool(server, FEEDBACK_TOOL, buildToolDescription(FEEDBACK_TOOL), inputSchema.shape, (report) =>
+    submitFeedback(webhook, report),
   )
 }

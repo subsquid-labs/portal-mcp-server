@@ -14,7 +14,12 @@ import {
 import { RequestCancelledError } from './helpers/errors.js'
 import { attachEvidenceReceipt } from './helpers/evidence-receipt.js'
 import { runWithGuardrailScope } from './helpers/guardrails.js'
-import { PORTAL_TOOL_NAMES, listsOutputSchemaFor, runWithOutputSchemaListing } from './helpers/mcp-registration.js'
+import {
+  FEEDBACK_TOOL,
+  PORTAL_TOOL_NAMES,
+  listsOutputSchemaFor,
+  runWithOutputSchemaListing,
+} from './helpers/mcp-registration.js'
 import { runWithPortalProgress } from './helpers/progress.js'
 import {
   combineAbortSignals,
@@ -38,7 +43,6 @@ import {
 } from './observability.js'
 import { registerSchemaResource } from './resources/schema.js'
 import { attachPortalSkills } from './skills.js'
-import { FEEDBACK_TOOL } from './tools/feedback.js'
 import { registerAllTools } from './tools/index.js'
 import {
   type ToolSelection,

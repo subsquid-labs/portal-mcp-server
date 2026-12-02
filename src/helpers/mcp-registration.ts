@@ -16,8 +16,10 @@ import { runWithPortalRequestDeadline } from './request-context.js'
 
 type PortalToolResult = CallToolResult | InputRequiredResult
 
+export const FEEDBACK_TOOL = 'portal_submit_feedback'
+
 const PORTAL_TOOL_TITLES: Record<string, string> = {
-  portal_submit_feedback: 'Submit Portal MCP feedback',
+  [FEEDBACK_TOOL]: 'Submit Portal MCP feedback',
   portal_list_networks: 'Find blockchain networks',
   portal_get_network_info: 'Check network status',
   portal_get_head: 'Get the latest block',
@@ -135,7 +137,7 @@ export function runWithOutputSchemaListing<T>(enabled: boolean, callback: () => 
   return outputSchemaListing.run(enabled, callback)
 }
 
-export function getPortalToolTitle(name: string): string {
+function getPortalToolTitle(name: string): string {
   const title = PORTAL_TOOL_TITLES[name]
   if (name.startsWith('__test_')) return name.slice('__test_'.length).replaceAll('_', ' ')
   if (!title) throw new Error(`Missing public title for MCP tool: ${name}`)
@@ -168,14 +170,20 @@ export function registerPortalTool<InputShape extends ZodRawShape>(
   const boundedHandler = (args: z.infer<z.ZodObject<InputShape>>, context: ServerContext) =>
     runWithPortalRequestDeadline(deadlineMs, async () => handler(args, context), { tool: name, stage: 'tool' })
 
+  const feedback = name === FEEDBACK_TOOL
+  const outputSchema = feedback
+    ? z.object({ status: z.literal('submitted'), message: z.string() })
+    : PORTAL_TOOL_OUTPUT_SCHEMA
   return server.registerTool(
     name,
     {
       title: getPortalToolTitle(name),
       description,
-      inputSchema: z.object(inputShape),
-      ...((outputSchemaListing.getStore() ?? true) ? { outputSchema: PORTAL_TOOL_OUTPUT_SCHEMA } : {}),
-      annotations: READ_ONLY_TOOL_ANNOTATIONS,
+      inputSchema: feedback ? z.strictObject(inputShape) : z.object(inputShape),
+      ...((outputSchemaListing.getStore() ?? true) ? { outputSchema } : {}),
+      annotations: feedback
+        ? { ...READ_ONLY_TOOL_ANNOTATIONS, readOnlyHint: false, idempotentHint: false }
+        : READ_ONLY_TOOL_ANNOTATIONS,
       _meta: activityExplorerMeta,
     },
     boundedHandler,
