@@ -11,7 +11,7 @@ import {
   getText,
   sleep,
 } from './test-helpers.ts'
-import { LEGACY_TOOL_NAMES, TOOL_SPECS, loadToolTestContext } from './tool-manifest.ts'
+import { LEGACY_TOOL_NAMES, OPTIONAL_WRITE_TOOLS, TOOL_SPECS, loadToolTestContext } from './tool-manifest.ts'
 
 const FIRST_CHOICE_TOOLS = new Set([
   'portal_list_networks',
@@ -128,7 +128,11 @@ async function main() {
   const { client } = connected
 
   try {
-    const { tools } = await client.listTools()
+    const { tools: listed } = await client.listTools()
+    const tools = listed.filter((tool) => !OPTIONAL_WRITE_TOOLS.includes(tool.name))
+    for (const tool of listed.filter((entry) => OPTIONAL_WRITE_TOOLS.includes(entry.name))) {
+      assert(tool.annotations?.readOnlyHint === false, `${tool.name} must declare its write side effect`)
+    }
     const actualNames = new Set(tools.map((tool) => tool.name))
     const manifestNames = new Set(TOOL_SPECS.map((tool) => tool.name))
     const missingFromServer = TOOL_SPECS.map((tool) => tool.name).filter((name) => !actualNames.has(name))

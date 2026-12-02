@@ -77,6 +77,12 @@ Advanced/debug:
 
 These groups are also the toolsets (`discovery`, `convenience`, `evm`, `solana`, `bitcoin`, `substrate`, `hyperliquid`, `tron`, `debug`). A deployment can trim the catalog with `MCP_TOOLSETS` or `MCP_TOOLS`, and an HTTP connection can narrow it further with `?toolsets=` or an `X-MCP-Toolsets` header; see the HTTP deployment notes. With nothing configured the full 31-tool surface is served, and the hosted endpoint keeps that default.
 
+### Optional feedback tool
+
+Self-hosted servers can enable `portal_submit_feedback` by setting `MCP_FEEDBACK_SLACK_WEBHOOK_URL` to a Slack incoming webhook for the intended review channel and restarting the server. Keep the URL in the server's secret configuration. If you limit the catalog, include the `feedback` toolset or the exact tool name. MCP clients discover it on reconnect.
+
+The agent drafts a summary, reproduction steps, observed and expected behavior, and a proposed fix. Review the report before sending and use public or synthetic inputs. A successful call confirms delivery to the channel. A maintainer can then review the proposal and, if Claude is connected to Slack and the repository, tag it in the thread with the approved scope and ask it to open a pull request.
+
 ## Supported data
 
 - EVM networks indexed by Portal, including Base, Ethereum, Optimism, Arbitrum, Monad, Hyperliquid EVM, and many others
@@ -212,7 +218,7 @@ grok plugin install --trust subsquid-labs/portal-mcp-server#plugins/portal
 
 ## ChatGPT
 
-In a workspace with custom MCP apps enabled, open **Settings → Apps → Create**, enter `https://portal.sqd.dev/mcp`, choose no authentication, scan the tools, and create the draft app. The server is read-only and does not require user credentials.
+In a workspace with custom MCP apps enabled, open **Settings → Apps → Create**, enter `https://portal.sqd.dev/mcp`, choose no authentication, scan the tools, and create the draft app. Blockchain tools are read-only and do not require user credentials.
 
 ## Claude Desktop
 
@@ -255,7 +261,7 @@ HTTP mode exposes MCP at `/` and `/mcp`, liveness at `/health`, and readiness at
 Useful environment variables:
 
 - `MCP_CURSOR_SECRET` the key pagination cursors are signed with. **Set it on any deployment running more than one process.** Unset, each process signs with its own random key, so a cursor issued by one instance is rejected by the next and clients lose their place across a restart or a load-balanced hop. It is also what stops a caller minting a cursor for a window the tool would never have offered.
-- `MCP_TOOLSETS` comma-separated toolsets to serve (`discovery`, `convenience`, `evm`, `solana`, `bitcoin`, `substrate`, `hyperliquid`, `tron`, `debug`; `all` or `default` for everything). Unknown names are ignored with a startup error. Wins over `MCP_TOOLS`. Default: all nine, the full 31-tool catalog.
+- `MCP_TOOLSETS` comma-separated toolsets to serve (`discovery`, `convenience`, `evm`, `solana`, `bitcoin`, `substrate`, `hyperliquid`, `tron`, `debug`; `all` or `default` for everything). Unknown names are ignored with a startup error. Wins over `MCP_TOOLS`. The default catalog includes all 31 blockchain tools. The optional `feedback` toolset requires a configured Slack webhook.
 - `MCP_TOOLS` comma-separated exact tool names to serve when `MCP_TOOLSETS` is unset.
 - Per connection, `?toolsets=evm` on the endpoint URL or an `X-MCP-Toolsets: evm` header narrows the deployment's set for that connection only; it can never add a toolset. Prompts that reference a tool outside the active set are not offered. The active set is a bounded label (`all`, one toolset name, or `custom`) on `mcp_tool_client_calls_total`.
 - `MCP_BIND` interface to listen on, default `127.0.0.1` (`0.0.0.0` in the Docker image)

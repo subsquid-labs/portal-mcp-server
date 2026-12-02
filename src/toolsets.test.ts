@@ -18,7 +18,7 @@ import {
 
 describe('toolset coverage', () => {
   it('gives every registered tool exactly one known toolset, matching the README groups', () => {
-    assert.equal(PORTAL_TOOL_NAMES.length, 31)
+    assert.equal(PORTAL_TOOL_NAMES.length, 32)
     const counts = new Map<string, number>()
     for (const name of PORTAL_TOOL_NAMES) {
       const toolset = toolsetOf(name)
@@ -31,6 +31,7 @@ describe('toolset coverage', () => {
       debug: 3,
       discovery: 4,
       evm: 8,
+      feedback: 1,
       hyperliquid: 3,
       solana: 3,
       substrate: 3,
@@ -44,7 +45,8 @@ describe('resolveDeploymentToolSelection', () => {
     const selection = resolveDeploymentToolSelection({})
     assert.equal(selection.label, 'all')
     assert.deepEqual(selection.warnings, [])
-    for (const name of PORTAL_TOOL_NAMES) assert.equal(isToolEnabled(selection, name), true)
+    for (const name of PORTAL_TOOL_NAMES)
+      assert.equal(isToolEnabled(selection, name), name !== 'portal_submit_feedback')
   })
 
   it('keeps only the named toolsets and reports unknown names', () => {

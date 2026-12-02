@@ -24,6 +24,7 @@ import { registerQueryBlocksTool } from './evm/query-blocks.js'
 import { registerQueryLogsTool } from './evm/query-logs.js'
 import { registerQueryTracesTool } from './evm/query-traces.js'
 import { registerQueryTransactionsTool } from './evm/query-transactions.js'
+import { registerFeedbackTool } from './feedback.js'
 // Hyperliquid
 import {
   registerHyperliquidAnalyticsTool,
@@ -43,7 +44,9 @@ import {
 // Tron
 import { registerTronQueryLogsTool, registerTronQueryTransactionsTool } from './tron/index.js'
 
-export function registerAllTools(server: McpServer) {
+export function registerAllTools(server: McpServer, feedbackWebhook?: string) {
+  registerFeedbackTool(server, feedbackWebhook)
+
   // Public discovery (4)
   registerListDatasetsTool(server)
   registerGetDatasetInfoTool(server)

@@ -17,6 +17,7 @@ import { runWithPortalRequestDeadline } from './request-context.js'
 type PortalToolResult = CallToolResult | InputRequiredResult
 
 const PORTAL_TOOL_TITLES: Record<string, string> = {
+  portal_submit_feedback: 'Submit Portal MCP feedback',
   portal_list_networks: 'Find blockchain networks',
   portal_get_network_info: 'Check network status',
   portal_get_head: 'Get the latest block',
@@ -134,7 +135,7 @@ export function runWithOutputSchemaListing<T>(enabled: boolean, callback: () => 
   return outputSchemaListing.run(enabled, callback)
 }
 
-function getPortalToolTitle(name: string): string {
+export function getPortalToolTitle(name: string): string {
   const title = PORTAL_TOOL_TITLES[name]
   if (name.startsWith('__test_')) return name.slice('__test_'.length).replaceAll('_', ' ')
   if (!title) throw new Error(`Missing public title for MCP tool: ${name}`)

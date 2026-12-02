@@ -8,10 +8,11 @@ type ToolCategory =
   | 'substrate'
   | 'hyperliquid'
   | 'tron'
+  | 'feedback'
   | 'debug'
-type ToolIntent = 'discover' | 'lookup' | 'query' | 'summary' | 'analytics' | 'chart' | 'debug'
+type ToolIntent = 'report' | 'discover' | 'lookup' | 'query' | 'summary' | 'analytics' | 'chart' | 'debug'
 type ToolVm = 'cross-chain' | 'evm' | 'solana' | 'bitcoin' | 'substrate' | 'hyperliquid' | 'tron'
-type ToolResultKind = 'list' | 'summary' | 'chart' | 'lookup'
+type ToolResultKind = 'list' | 'summary' | 'chart' | 'lookup' | 'receipt'
 type TimeInput = 'blocks' | 'timeframe' | 'timestamps'
 
 type ToolExample = {
@@ -77,6 +78,30 @@ export type ToolExecutionMetadataInput = {
 }
 
 const TOOL_DEFINITIONS: Record<string, ToolDefinition> = {
+  portal_submit_feedback: {
+    name: 'portal_submit_feedback',
+    audience: 'public',
+    category: 'feedback',
+    intent: 'report',
+    vm: [],
+    result_kind: 'receipt',
+    normalized_output: false,
+    summary: 'Send a report and proposed fix to the maintainer Slack channel for review.',
+    when_to_use: ['Show the user the report and send it only with their approval. Use public or synthetic examples.'],
+    avoid_when: ['Omit credentials, private data, conversation history, and raw logs.'],
+    examples: [
+      {
+        label: 'Report an unclear error message',
+        input: {
+          summary: 'The interval error omits the unit.',
+          reproduction: 'Request a chart with an unsupported interval.',
+          observed: 'The error asks for a number.',
+          expected: 'The error names the time unit.',
+          proposed_fix: 'Include the unit and a valid example.',
+        },
+      },
+    ],
+  },
   portal_list_networks: {
     name: 'portal_list_networks',
     audience: 'public',

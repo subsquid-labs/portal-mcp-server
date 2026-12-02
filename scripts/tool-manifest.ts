@@ -502,6 +502,9 @@ export const LEGACY_TOOL_NAMES = [
   'portal_aggregate_hyperliquid_fills',
 ] as const
 
+// Live checks exercise the data catalog. Optional writes are exercised with mocked delivery.
+export const OPTIONAL_WRITE_TOOLS: readonly string[] = ['portal_submit_feedback']
+
 export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'portal_list_networks',

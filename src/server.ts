@@ -38,10 +38,12 @@ import {
 } from './observability.js'
 import { registerSchemaResource } from './resources/schema.js'
 import { attachPortalSkills } from './skills.js'
+import { FEEDBACK_TOOL } from './tools/feedback.js'
 import { registerAllTools } from './tools/index.js'
 import {
   type ToolSelection,
   type Toolset,
+  feedbackWebhook,
   getActiveToolSelection,
   isToolEnabled,
   narrowToolSelection,
@@ -127,10 +129,14 @@ export function getPortalServerInstructions(selection: ToolSelection = getActive
       ? ` Chain-specific MCP query tools cover ${joinPhrases(families)}. Prefer timeframe for recent windows and from_block/to_block for exact evidence. No authentication is required.`
       : ' Prefer timeframe for recent windows and from_block/to_block for exact evidence. No authentication is required.'
 
-  return base + app + network
+  const feedback = enabled(FEEDBACK_TOOL)
+    ? ' With user approval, send reproducible tool issues and proposed fixes using portal_submit_feedback.'
+    : ''
+  return base + app + network + feedback
 }
 
 /* Resolved once per process; a connection may only narrow it. */
+const FEEDBACK_WEBHOOK = feedbackWebhook(process.env.MCP_FEEDBACK_SLACK_WEBHOOK_URL)
 const DEPLOYMENT_TOOL_SELECTION = resolveDeploymentToolSelection(process.env)
 for (const warning of DEPLOYMENT_TOOL_SELECTION.warnings) {
   console.error(`[mcp:toolsets] ${warning}`)
@@ -195,7 +201,9 @@ function buildPortalServer(runtimeContext: RuntimeRequestContext, appEnabled: bo
           ? (extraCandidate as ServerContext)
           : undefined
       const toolArgs = (
-        handlerArgs.length > 1 && handlerArgs[0] && typeof handlerArgs[0] === 'object' ? handlerArgs[0] : {}
+        toolName !== FEEDBACK_TOOL && handlerArgs.length > 1 && handlerArgs[0] && typeof handlerArgs[0] === 'object'
+          ? handlerArgs[0]
+          : {}
       ) as Record<string, unknown>
       const requestSignal = combineAbortSignals(getPortalRequestSignal(), requestContext?.mcpReq.signal)
       const envelope = requestContext?.mcpReq.envelope as Record<string, unknown> | undefined
@@ -288,7 +296,7 @@ function buildPortalServer(runtimeContext: RuntimeRequestContext, appEnabled: bo
                large answer, and it happens after every fetch has returned, so
                it is worth its own span rather than unexplained tail. */
             const result = await recordChildSpan('mcp.format_result', {}, async () =>
-              attachEvidenceReceipt(toolName, toolArgs, handlerResult),
+              toolName === FEEDBACK_TOOL ? handlerResult : attachEvidenceReceipt(toolName, toolArgs, handlerResult),
             )
             const status = classifyToolOutcome({ result })
             toolCallsTotal.inc({
@@ -393,7 +401,7 @@ function buildPortalServer(runtimeContext: RuntimeRequestContext, appEnabled: bo
   }
 
   // Register all tools
-  registerAllTools(server)
+  registerAllTools(server, FEEDBACK_WEBHOOK)
   ;(server.server as any).setRequestHandler = originalSetRequestHandler
 
   /* In auto mode without an explicit ?app= override, resolve SQD Explorer

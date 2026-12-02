@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Added optional `portal_submit_feedback` for sending a user-approved issue report and proposed fix to maintainers.
+
 ## [0.8.7] - 2026-11-26
 
 Portal requests now absorb transient `429`, `529`, and `5xx` errors with bounded exponential retries, admission-slot yielding, and shared metadata/timestamp caching before surfacing errors to clients. This release also adds MCP Skills (SEP-2640), `2026-07-28` cache hints, server icons and a well-known Server Card, live progress notifications, capability-gated form elicitation, automatic SQD Explorer activation for MCP Apps hosts, direct single-transaction and Bitcoin address lookups, Tron parity across convenience tools, non-EVM schema resources, smaller tool envelopes, a browser setup page on the MCP endpoint, and per-platform Gemini release archives.
