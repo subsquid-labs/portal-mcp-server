@@ -97,6 +97,7 @@ const SUMMARIES = new Set([
 ])
 
 const LOOKUPS = new Set([
+  'portal_submit_feedback',
   'portal_list_networks',
   'portal_get_network_info',
   'portal_get_head',

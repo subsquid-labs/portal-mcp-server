@@ -30,6 +30,7 @@ export const TOOLSETS = [
   'hyperliquid',
   'tron',
   'debug',
+  'feedback',
 ] as const
 
 export type Toolset = (typeof TOOLSETS)[number]
@@ -45,6 +46,7 @@ export interface ToolSelection {
   warnings: string[]
 }
 
+const DEFAULT_TOOLSETS: ReadonlySet<Toolset> = new Set(TOOLSETS.filter((name) => name !== 'feedback'))
 const ALL_TOOLSETS: ReadonlySet<Toolset> = new Set(TOOLSETS)
 
 function isToolset(value: string): value is Toolset {
@@ -76,7 +78,14 @@ function labelFor(toolsets: ReadonlySet<Toolset>, tools?: ReadonlySet<string>): 
   return 'custom'
 }
 
-export const FULL_TOOL_SELECTION: ToolSelection = { toolsets: ALL_TOOLSETS, label: 'all', warnings: [] }
+export const FULL_TOOL_SELECTION: ToolSelection = { toolsets: DEFAULT_TOOLSETS, label: 'all', warnings: [] }
+
+export function feedbackWebhook(raw: string | undefined): string | undefined {
+  const url = raw?.trim()
+  return url && /^https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(url)
+    ? url
+    : undefined
+}
 
 /**
  * Deployment-wide selection from the environment. `MCP_TOOLSETS` wins over
@@ -92,7 +101,10 @@ export function resolveDeploymentToolSelection(env: {
   MCP_TOOLS?: string | undefined
   [key: string]: string | undefined
 }): ToolSelection {
+  const webhook = feedbackWebhook(env.MCP_FEEDBACK_SLACK_WEBHOOK_URL)
+  const available = webhook ? ALL_TOOLSETS : DEFAULT_TOOLSETS
   const warnings: string[] = []
+  if (env.MCP_FEEDBACK_SLACK_WEBHOOK_URL && !webhook) warnings.push('Invalid Slack webhook. Feedback is disabled.')
   if (env.MCP_TOOLSETS?.trim()) {
     const parsed = parseToolsetList(env.MCP_TOOLSETS)
     if (parsed.unknown.length > 0) {
@@ -103,9 +115,9 @@ export function resolveDeploymentToolSelection(env: {
     if (env.MCP_TOOLS?.trim()) warnings.push('MCP_TOOLS is ignored because MCP_TOOLSETS is set.')
     if (parsed.all || parsed.toolsets.length === 0) {
       if (!parsed.all) warnings.push('MCP_TOOLSETS named no known toolset; serving the full surface.')
-      return { toolsets: ALL_TOOLSETS, label: 'all', warnings }
+      return { toolsets: available, label: 'all', warnings }
     }
-    const toolsets = new Set(parsed.toolsets)
+    const toolsets = new Set(parsed.toolsets.filter((name) => available.has(name)))
     return { toolsets, label: labelFor(toolsets), warnings }
   }
   if (env.MCP_TOOLS?.trim()) {
@@ -120,11 +132,11 @@ export function resolveDeploymentToolSelection(env: {
     if (unknown.length > 0) warnings.push(`MCP_TOOLS ignores unknown tool name(s): ${unknown.join(', ')}.`)
     if (tools.size === 0) {
       warnings.push('MCP_TOOLS named no known tool; serving the full surface.')
-      return { toolsets: ALL_TOOLSETS, label: 'all', warnings }
+      return { toolsets: available, label: 'all', warnings }
     }
-    return { toolsets: ALL_TOOLSETS, tools, label: 'custom', warnings }
+    return { toolsets: available, tools, label: 'custom', warnings }
   }
-  return { toolsets: ALL_TOOLSETS, label: 'all', warnings }
+  return { toolsets: available, label: 'all', warnings }
 }
 
 /**
