@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.8.8] - Unreleased
+
+Hyperliquid analytics, candles, time series, wallet summaries, and timestamp lookups now deduplicate market trading volume to single-sided taker trades, report taker opening notional bias and builder fees explicitly, map Hyperliquid sell sides accurately, and send Unix seconds to Portal timestamp lookups.
+
+### Fixes
+
+- **Hyperliquid single-sided market volume.** `portal_hyperliquid_get_analytics`, `portal_hyperliquid_get_ohlc` (when unfiltered by `user`), and `portal_get_time_series` (`metric: "volume"`) now request `crossed` and deduplicate market volume to single-sided taker trades (`crossed=true`) instead of summing both maker and taker fills (2x). Analytics still reports two-sided per-account fill notional separately in `total_fill_notional_usd` and per-coin `fill_notional_usd`, while `top_traders_by_volume` and user-filtered OHLC continue to sum each trader's own maker and taker fills. `portal_hyperliquid_query_fills` (`response_format: "summary"`) now reports `taker_volume_usd` and `taker_fills` alongside page fill notional and discloses page-only scope.
+- **Hyperliquid directional bias, builder fees, and liquidation notice.** `portal_hyperliquid_get_analytics` now computes `long_short_ratio` from taker opening USD notional (`Open Long` vs `Open Short` where `crossed=true`) so passive maker fills do not invert directional labels, exposes the unweighted all-rows count ratio separately in `open_fill_count_ratio`, tracks `builderFee` separately in `builder_fees_usd` / `builder_fees_by_token`, and clarifies in the liquidation notice that Portal fills omit Hyperliquid liquidation metadata needed to distinguish market liquidations from ordinary closes.
+- **Hyperliquid timestamp filtering and lookup units.** `portal_hyperliquid_get_analytics` now filters explicit `from_timestamp` / `to_timestamp` windows against `fill.time` and discloses inclusive-second semantics. `timestampToBlock` now sends Unix seconds (instead of milliseconds) to Portal's `/timestamps/{ts}/block` endpoint for `hyperliquid-fills` and `tron-mainnet`, avoiding 404 fallbacks on every lookup.
+- **Hyperliquid wallet movement direction and schema resource.** `portal_get_wallet_summary` now maps Hyperliquid ask side `'A'` to `direction: "out"` and bid side `'B'` to `direction: "in"` instead of labelling all fills `'in'`. `sqd://schema/hyperliquid` now lists all 20 accepted `hyperliquid-fills` fields, adding `cloid`, `builder`, and `twapId`.
+
+**Full Changelog**: https://github.com/subsquid-labs/portal-mcp-server/compare/v0.8.7...v0.8.8
+
 ## [0.8.7] - 2026-11-26
 
 Portal requests now absorb transient `429`, `529`, and `5xx` errors with bounded exponential retries, admission-slot yielding, and shared metadata/timestamp caching before surfacing errors to clients. This release also adds MCP Skills (SEP-2640), `2026-07-28` cache hints, server icons and a well-known Server Card, live progress notifications, capability-gated form elicitation, automatic SQD Explorer activation for MCP Apps hosts, direct single-transaction and Bitcoin address lookups, Tron parity across convenience tools, non-EVM schema resources, smaller tool envelopes, a browser setup page on the MCP endpoint, and per-platform Gemini release archives.
