@@ -263,6 +263,9 @@ export function summarizeHyperliquidFills(fills: any[]): any {
   const coins = new Set<string>()
   const dirCounts: Record<string, number> = {}
   let totalVolume = 0,
+    takerVolume = 0,
+    takerFills = 0,
+    unknownCrossedFills = 0,
     totalPnl = 0
   const fees = createHyperliquidFeeAccumulator()
 
@@ -272,6 +275,12 @@ export function summarizeHyperliquidFills(fills: any[]): any {
     if (fill.coin) coins.add(fill.coin)
     const notional = toFiniteNumber(fill.px) * toFiniteNumber(fill.sz)
     totalVolume += notional
+    if (fill.crossed === true) {
+      takerVolume += notional
+      takerFills += 1
+    } else if (fill.crossed !== false) {
+      unknownCrossedFills += 1
+    }
     accumulateHyperliquidFee(fees, fill)
     totalPnl += toFiniteNumber(fill.closedPnl)
     const dir = fill.dir || 'Unknown'
@@ -289,6 +298,13 @@ export function summarizeHyperliquidFills(fills: any[]): any {
     unique_traders: traders.size,
     unique_coins: coins.size,
     total_volume_usd: parseFloat(totalVolume.toFixed(2)),
+    volume_basis: 'page_fill_notional',
+    ...(unknownCrossedFills === 0
+      ? {
+          taker_fills: takerFills,
+          taker_volume_usd: parseFloat(takerVolume.toFixed(2)),
+        }
+      : {}),
     ...summarizeHyperliquidFees(fees),
     total_realized_pnl: parseFloat(totalPnl.toFixed(2)),
     direction_breakdown: dirCounts,

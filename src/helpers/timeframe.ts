@@ -432,9 +432,10 @@ function dedupeTimeframeLookup(key: string, fn: () => Promise<number>): Promise<
  * block time estimation. The fallback remains explicit in the result
  * provenance while retries absorb rate limits and normal worker rotation.
  */
-function portalTimestampValue(dataset: string, timestamp: number): number {
-  const chainType = detectChainType(dataset)
-  return chainType === 'hyperliquidFills' || chainType === 'tron' ? Math.floor(timestamp * 1000) : Math.floor(timestamp)
+function portalTimestampValue(_dataset: string, timestamp: number): number {
+  // Portal's /timestamps/{ts}/block endpoint takes Unix seconds across all
+  // datasets, including datasets whose block headers carry millisecond timestamps.
+  return Math.floor(timestamp)
 }
 
 export async function timestampToBlock(dataset: string, timestamp: number): Promise<number> {

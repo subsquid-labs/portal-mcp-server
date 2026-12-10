@@ -1809,6 +1809,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
         if (metric === 'volume') {
           fillFields.px = true
           fillFields.sz = true
+          fillFields.crossed = true
         }
         if (metric === 'unique_traders') {
           fillFields.user = true
@@ -1843,7 +1844,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               const bucketTimestamp = Math.floor(ts / intervalSeconds) * intervalSeconds
               const bucket = getBucket(bucketTimestamp)
               bucket.fills += 1
-              if (metric === 'volume') {
+              if (metric === 'volume' && fill.crossed === true) {
                 const price = parseExactDecimal(fill.px)
                 const size = parseExactDecimal(fill.sz)
                 if (price && size && price.coefficient > 0n && size.coefficient > 0n) {
@@ -1895,13 +1896,22 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           unit: getMetricUnit(metric) ?? (metric === 'unique_traders' ? 'traders' : 'count'),
           aggregation:
             metric === 'volume'
-              ? 'sum_price_times_size_per_bucket'
+              ? 'sum_single_sided_taker_price_times_size_per_bucket'
               : metric === 'unique_traders'
                 ? 'distinct_trader_addresses_per_bucket'
                 : 'fill_rows_per_bucket',
           presence_field: 'has_fills',
           presence_semantics: 'true when at least one valid fill row falls inside the bucket and requested time window',
         }
+        const hyperliquidNotices = [
+          ...notices,
+          ...(metric === 'volume'
+            ? ['Hyperliquid volume buckets sum deduplicated single-sided taker volume (crossed=true).']
+            : metric === 'fill_count'
+              ? ['Hyperliquid fill_count counts raw fill rows (each matched trade produces maker and taker rows).']
+              : []),
+          ...getTimestampWindowNotices(resolvedWindow),
+        ]
         const resultMessage = withWindowNotice(
           buildTimeSeriesAnswer({
             dataset,
@@ -1973,9 +1983,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           resultMessage,
           {
             toolName: 'portal_get_time_series',
-            ...(notices.length + getTimestampWindowNotices(resolvedWindow).length > 0
-              ? { notices: [...notices, ...getTimestampWindowNotices(resolvedWindow)] }
-              : {}),
+            ...(hyperliquidNotices.length > 0 ? { notices: hyperliquidNotices } : {}),
             freshness: buildQueryFreshness({
               finality: 'latest',
               headBlockNumber: head.number,

@@ -3936,12 +3936,14 @@ async function buildNonEvmWalletSummary(params: {
     const size = parseExactDecimal(fill.sz)
     const volume = price && size ? multiplyExactDecimals(price, size) : EXACT_DECIMAL_ZERO
     const volumeExact = formatExactDecimal(volume)
+    const normalizedSide = String(fill.side || '')
+      .trim()
+      .toLowerCase()
     return {
-      direction: String(fill.side || '')
-        .toLowerCase()
-        .includes('sell')
-        ? ('out' as const)
-        : ('in' as const),
+      direction:
+        normalizedSide === 'a' || normalizedSide === 'ask' || normalizedSide.includes('sell')
+          ? ('out' as const)
+          : ('in' as const),
       asset_type: 'hyperliquid_coin' as const,
       asset: String(fill.coin || 'UNKNOWN'),
       amount: `$${volumeExact}`,

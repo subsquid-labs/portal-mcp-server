@@ -366,3 +366,21 @@ describe('timeframe lookup caching and deduplication', () => {
     assert.ok(Date.now() - startedAt < 10_000, `fell back after ${Date.now() - startedAt}ms`)
   })
 })
+
+describe('timestampToBlock units', () => {
+  it('sends Unix seconds to Portal /timestamps/ for Hyperliquid and Tron', async () => {
+    const requestedUrls: string[] = []
+    globalThis.fetch = async (input) => {
+      const url = String(input)
+      requestedUrls.push(url)
+      return Response.json({ block_number: 1_040_163_814 })
+    }
+
+    await timestampToBlock('hyperliquid-fills', 1_781_784_000)
+    await timestampToBlock('tron-mainnet', 1_781_784_000)
+
+    assert.equal(requestedUrls.length, 2)
+    assert.ok(requestedUrls[0].endsWith('/datasets/hyperliquid-fills/timestamps/1781784000/block'))
+    assert.ok(requestedUrls[1].endsWith('/datasets/tron-mainnet/timestamps/1781784000/block'))
+  })
+})

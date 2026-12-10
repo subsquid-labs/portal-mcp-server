@@ -13,8 +13,10 @@ const fill = (over: Record<string, unknown> = {}) => ({
   px: '100',
   sz: '2',
   dir: 'Open Long',
+  crossed: true,
   fee: '0.5',
   feeToken: 'USDC',
+  builderFee: null,
   closedPnl: '0',
   ...over,
 })
@@ -75,18 +77,42 @@ test('realized PnL keeps its sign too', () => {
   assert.equal(Number(totals.totalPnl.toFixed(2)), -79.5)
 })
 
-test('volume, fills, traders and coins accumulate across fills', () => {
+test('volume, fills, traders and coins deduplicate maker/taker market volume', () => {
   const totals = createFillAccumulator()
-  accumulateFill(totals, fill({ px: '100', sz: '2' }))
-  accumulateFill(totals, fill({ user: '0xbbbb000000000000000000000000000000000002', coin: 'ETH', px: '50', sz: '3' }))
-  accumulateFill(totals, fill({ px: '10', sz: '1' }))
+  // Matched BTC trade: taker (crossed=true) + maker (crossed=false), each $200 notional
+  accumulateFill(totals, fill({ px: '100', sz: '2', crossed: true }))
+  accumulateFill(
+    totals,
+    fill({
+      user: '0xcccc000000000000000000000000000000000003',
+      px: '100',
+      sz: '2',
+      dir: 'Open Short',
+      crossed: false,
+    }),
+  )
+  accumulateFill(
+    totals,
+    fill({ user: '0xbbbb000000000000000000000000000000000002', coin: 'ETH', px: '50', sz: '3', crossed: true }),
+  )
+  accumulateFill(totals, fill({ px: '10', sz: '1', crossed: true }))
 
-  assert.equal(totals.totalFills, 3)
-  assert.equal(totals.totalVolume, 360)
-  assert.equal(totals.traders.size, 2)
+  assert.equal(totals.totalFills, 4)
+  assert.equal(totals.takerFills, 3)
+  assert.equal(totals.makerFills, 1)
+  assert.equal(totals.unknownCrossedFills, 0)
+  // Single-sided market volume counts taker rows only (200 + 150 + 10 = 360)
+  assert.equal(totals.marketVolume, 360)
+  // Per-account fill notional sums all rows (200 + 200 + 150 + 10 = 560)
+  assert.equal(totals.totalVolume, 560)
+  assert.equal(totals.traders.size, 3)
   assert.deepEqual([...totals.allCoins].sort(), ['BTC', 'ETH'])
-  assert.equal(totals.coinData.get('BTC')?.fills, 2)
-  assert.equal(totals.coinData.get('ETH')?.volume, 150)
+  assert.equal(totals.coinData.get('BTC')?.fills, 3)
+  assert.equal(totals.coinData.get('BTC')?.marketVolume, 210)
+  assert.equal(totals.coinData.get('BTC')?.volume, 410)
+  assert.equal(totals.coinData.get('ETH')?.marketVolume, 150)
+  // Per-trader volume still counts that trader's own maker fill
+  assert.equal(totals.traderData.get('0xcccc000000000000000000000000000000000003')?.volume, 200)
   assert.equal(totals.traderData.get('0xbbbb000000000000000000000000000000000002')?.coins.size, 1)
 })
 
@@ -120,18 +146,32 @@ test('analytics preserves unavailable metrics and caches only the resolved block
   type Payload = {
     overview: {
       total_fills: number
+      matched_trades: number | null
+      total_volume_usd: number | null
+      volume_basis: string
+      total_fill_notional_usd: number
       total_fees_usd: number | null
       fees_status: string
       fees_by_token: Array<{ fee_token: string; total_fees: string | null }>
+      builder_fees_usd: number | null
+      builder_fees_status: string
+      builder_fee_fills: number
       long_short_ratio: number | null
       long_short_label: string
+      long_short_basis: string
+      open_fill_count_ratio: number | null
     }
     liquidations: { status?: string; count: number | null; volume_usd: number | null }
     volume_by_coin: Array<{
       coin: string
+      volume_usd: number | null
+      fill_notional_usd: number
+      matched_trades: number | null
       fees_usd: number | null
       fees_status: string
+      builder_fees_usd: number | null
       long_short_ratio: number | null
+      open_fill_count_ratio: number | null
     }>
     _ui: { metric_cards: Array<{ id: string }> }
     top_pnl_winners: Array<{ realized_pnl: number; pnl_formatted: string }>
@@ -178,7 +218,8 @@ test('analytics preserves unavailable metrics and caches only the resolved block
     if (url.pathname.endsWith('/metadata')) return json({ start_block: 0 })
     if (url.pathname.endsWith('/head') || url.pathname.endsWith('/finalized-head')) return json({ number: head })
     if (url.pathname.includes('/timestamps/')) {
-      const timestamp = Number(url.pathname.split('/').at(-2)) / 1000
+      const timestamp = Number(url.pathname.split('/').at(-2))
+      assert.ok(timestamp < 1e12, `expected Unix seconds in /timestamps/, got ${timestamp}`)
       return json({ block_number: timestamp - 1_700_000_000 })
     }
     assert.ok(url.pathname.endsWith('/stream'), `Unexpected request: ${url}`)
@@ -186,10 +227,13 @@ test('analytics preserves unavailable metrics and caches only the resolved block
       fromBlock: number
       toBlock: number
       fills?: Array<{ coin?: string[] }>
-      fields?: { fill?: { feeToken?: boolean } }
+      fields?: { fill?: { feeToken?: boolean; crossed?: boolean; builderFee?: boolean; time?: boolean } }
     }
     if (query.fills) {
       assert.equal(query.fields?.fill?.feeToken, true, 'fee amounts require their source unit')
+      assert.equal(query.fields?.fill?.crossed, true, 'market volume requires the crossed flag')
+      assert.equal(query.fields?.fill?.builderFee, true, 'builder fees must be requested separately')
+      assert.equal(query.fields?.fill?.time, true, 'fill timestamps must be requested for boundary filtering')
       aggregationRequests += 1
       now += 100
       return json({
@@ -202,11 +246,58 @@ test('analytics preserves unavailable metrics and caches only the resolved block
               ? [fill({ dir: 'Open Short' })]
               : query.fills[0]?.coin?.[0] === 'BALANCED'
                 ? [fill({ dir: 'Open Long' }), fill({ dir: 'Open Short' })]
-                : [
-                    fill({ dir: 'Open Long', closedPnl: '-10' }),
-                    fill({ user: '0xbbbb000000000000000000000000000000000002', dir: 'Long > Short', closedPnl: '5' }),
-                    fill({ user: '0xcccc000000000000000000000000000000000003', dir: 'Buy', closedPnl: '0' }),
-                  ]),
+                : query.fills[0]?.coin?.[0] === 'MAKER_TAKER_PAIR'
+                  ? [
+                      // Taker opens long ($300), maker passively opens short (2 x $150)
+                      fill({ dir: 'Open Long', px: '100', sz: '3', crossed: true, builderFee: '0.75' }),
+                      fill({
+                        user: '0xbbbb000000000000000000000000000000000002',
+                        dir: 'Open Short',
+                        px: '100',
+                        sz: '1.5',
+                        crossed: false,
+                      }),
+                      fill({
+                        user: '0xcccc000000000000000000000000000000000003',
+                        dir: 'Open Short',
+                        px: '100',
+                        sz: '1.5',
+                        crossed: false,
+                      }),
+                      // Taker opens short ($100), maker passively opens long ($100)
+                      fill({
+                        user: '0xdddd000000000000000000000000000000000004',
+                        dir: 'Open Short',
+                        px: '100',
+                        sz: '1',
+                        crossed: true,
+                      }),
+                      fill({
+                        user: '0xeeee000000000000000000000000000000000005',
+                        dir: 'Open Long',
+                        px: '100',
+                        sz: '1',
+                        crossed: false,
+                      }),
+                    ]
+                  : query.fills[0]?.coin?.[0] === 'TIME_FILTER'
+                    ? [
+                        // Before window start
+                        fill({ time: (1_700_000_000 + query.fromBlock - 5) * 1000, px: '100', sz: '9' }),
+                        // Inside window
+                        fill({ time: (1_700_000_000 + query.fromBlock) * 1000, px: '100', sz: '2' }),
+                        // After window end
+                        fill({ time: (1_700_000_000 + query.toBlock + 5) * 1000, px: '100', sz: '7' }),
+                      ]
+                    : [
+                        fill({ dir: 'Open Long', closedPnl: '-10' }),
+                        fill({
+                          user: '0xbbbb000000000000000000000000000000000002',
+                          dir: 'Long > Short',
+                          closedPnl: '5',
+                        }),
+                        fill({ user: '0xcccc000000000000000000000000000000000003', dir: 'Buy', closedPnl: '0' }),
+                      ]),
       })
     }
     const blocks = Array.from({ length: query.toBlock - query.fromBlock + 1 }, (_, index) => ({
@@ -240,8 +331,9 @@ test('analytics preserves unavailable metrics and caches only the resolved block
     )
     assert.ok(fresh.top_pnl_winners.every((trader) => !trader.pnl_formatted.includes('+-')))
   })
-  await t.test('the volume basis names the account fill notional', () => {
-    assert.ok(fresh._notices?.some((notice) => /per-account fill notional/.test(notice)))
+  await t.test('the volume basis names single-sided taker market volume and fill notional', () => {
+    assert.ok(fresh._notices?.some((notice) => /single-sided taker trade volume/.test(notice)))
+    assert.equal(fresh.overview.volume_basis, 'single_sided_taker')
   })
 
   const cached = (await callTool({ timeframe: '1h', response_format: 'full' })).structuredContent
@@ -312,4 +404,43 @@ test('analytics preserves unavailable metrics and caches only the resolved block
       assert.equal(payload.overview.long_short_ratio, null)
     })
   }
+
+  const pairPayload = (await callTool({ timeframe: '1h', response_format: 'full', coin: ['MAKER_TAKER_PAIR'] }))
+    .structuredContent
+  await t.test(
+    'maker/taker pairs deduplicate market volume, measure taker opening bias, and separate builder fees',
+    () => {
+      assert.equal(pairPayload.overview.total_fills, 5)
+      assert.equal(pairPayload.overview.matched_trades, 2)
+      assert.equal(pairPayload.overview.total_volume_usd, 400)
+      assert.equal(pairPayload.overview.total_fill_notional_usd, 800)
+      assert.equal(pairPayload.overview.volume_basis, 'single_sided_taker')
+      // Taker opens: $300 Open Long vs $100 Open Short => 3.0 Long-biased
+      // Even though all-rows open counts are 2 Open Long vs 3 Open Short (0.667)
+      assert.equal(pairPayload.overview.long_short_ratio, 3)
+      assert.equal(pairPayload.overview.long_short_label, 'Long-biased')
+      assert.equal(pairPayload.overview.long_short_basis, 'taker_opening_notional')
+      assert.equal(pairPayload.overview.open_fill_count_ratio, 0.667)
+      assert.equal(pairPayload.overview.builder_fees_usd, 0.75)
+      assert.equal(pairPayload.overview.builder_fee_fills, 1)
+      assert.equal(pairPayload.volume_by_coin[0].volume_usd, 400)
+      assert.equal(pairPayload.volume_by_coin[0].fill_notional_usd, 800)
+      assert.equal(pairPayload.volume_by_coin[0].long_short_ratio, 3)
+      assert.equal(pairPayload.volume_by_coin[0].open_fill_count_ratio, 0.667)
+    },
+  )
+
+  const timeFiltered = (
+    await callTool({
+      from_timestamp: 1_700_999_000,
+      to_timestamp: 1_700_999_600,
+      response_format: 'full',
+      coin: ['TIME_FILTER'],
+    })
+  ).structuredContent
+  await t.test('explicit timestamp windows filter fills by fill.time and disclose inclusive-second semantics', () => {
+    assert.equal(timeFiltered.overview.total_fills, 1)
+    assert.equal(timeFiltered.overview.total_volume_usd, 200)
+    assert.ok(timeFiltered._notices?.some((notice) => /inclusive of the start and end second/i.test(notice)))
+  })
 })

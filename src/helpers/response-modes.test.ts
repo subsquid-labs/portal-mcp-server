@@ -112,6 +112,17 @@ describe('summarizeHyperliquidFills', () => {
     })
   }
 
+  it('reports taker_volume_usd separately when crossed flags are present', () => {
+    const summary = summarizeHyperliquidFills([
+      { ...NORMALIZED_FILLS[0], crossed: true },
+      { ...NORMALIZED_FILLS[0], user: '0x2222222222222222222222222222222222222222', crossed: false },
+    ])
+    assert.equal(summary.volume_basis, 'page_fill_notional')
+    assert.equal(summary.total_volume_usd, 19000)
+    assert.equal(summary.taker_volume_usd, 9500)
+    assert.equal(summary.taker_fills, 1)
+  })
+
   it('reports an empty page instead of aggregates', () => {
     assert.deepEqual(summarizeHyperliquidFills([]), { count: 0, summary: 'No fills found' })
   })

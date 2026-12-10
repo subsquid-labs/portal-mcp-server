@@ -46,6 +46,7 @@ export type HyperliquidFill = Record<string, unknown> & {
   fillIndex?: number | string
   px?: number | string
   sz?: number | string
+  crossed?: boolean
 }
 
 type CandleAccumulator = {
@@ -58,6 +59,7 @@ type CandleAccumulator = {
   volume: ExactDecimal
   base_volume: ExactDecimal
   fill_count: number
+  trade_count: number
   notional_sum: ExactDecimal
 }
 
@@ -164,6 +166,7 @@ function getOrCreateBucket(buckets: Map<number, CandleAccumulator>, bucketTimest
       volume: EXACT_DECIMAL_ZERO,
       base_volume: EXACT_DECIMAL_ZERO,
       fill_count: 0,
+      trade_count: 0,
       notional_sum: EXACT_DECIMAL_ZERO,
     }
     buckets.set(bucketTimestamp, bucket)
@@ -304,6 +307,7 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
         fillIndex: true,
         px: true,
         sz: true,
+        crossed: true,
       }
 
       const accumulateRange = async (
@@ -371,10 +375,13 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
                 bucket.close = price
                 bucket.close_order = order
               }
-              bucket.volume = addExactDecimals(bucket.volume, notional)
-              bucket.base_volume = addExactDecimals(bucket.base_volume, size)
               bucket.fill_count += 1
-              bucket.notional_sum = addExactDecimals(bucket.notional_sum, notional)
+              if (user || fill.crossed === true) {
+                bucket.volume = addExactDecimals(bucket.volume, notional)
+                bucket.base_volume = addExactDecimals(bucket.base_volume, size)
+                bucket.trade_count += 1
+                bucket.notional_sum = addExactDecimals(bucket.notional_sum, notional)
+              }
             }
           },
         })
@@ -554,12 +561,14 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           vwap: vwap.value,
           vwap_rounded: vwap.rounded,
           fill_count: bucket?.fill_count ?? 0,
+          trade_count: bucket?.trade_count ?? 0,
           has_fills: (bucket?.fill_count ?? 0) > 0,
         }
       })
 
       const filledBuckets = ohlc.filter((bucket) => bucket.fill_count > 0).length
       const totalWindowFills = ohlc.reduce((sum, bucket) => sum + bucket.fill_count, 0)
+      const totalWindowTrades = ohlc.reduce((sum, bucket) => sum + bucket.trade_count, 0)
       const totalWindowVolume = alignedBuckets.reduce(
         (sum, { bucket }) => addExactDecimals(sum, bucket?.volume ?? EXACT_DECIMAL_ZERO),
         EXACT_DECIMAL_ZERO,
@@ -615,8 +624,10 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
         filled_buckets: filledBuckets,
         empty_buckets: ohlc.length - filledBuckets,
         total_fills: totalWindowFills,
+        total_trades: totalWindowTrades,
         total_volume: formatExactDecimal(totalWindowVolume),
         total_base_volume: formatExactDecimal(totalWindowBaseVolume),
+        volume_basis: user ? 'account_fill_notional' : 'single_sided_taker',
         from_block: scannedFromBlock,
         to_block: endBlock,
         ...(latestTimestamp > 0
@@ -662,6 +673,11 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           )}`
         : describeTimeWindowInput(duration)
       const notices = getTimestampWindowNotices(resolvedWindow)
+      notices.push(
+        user
+          ? "Candle volume and base_volume sum this trader's own fills (maker and taker)."
+          : 'Candle volume and base_volume are deduplicated single-sided taker volume (crossed=true); fill_count counts all matched fill rows (maker and taker).',
+      )
       if (!finalBucketComplete) {
         notices.push(
           'The final candle is still open or covers only part of the requested interval. Do not treat it as a closed candle.',

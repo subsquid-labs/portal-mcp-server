@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  accumulateHyperliquidBuilderFee,
   accumulateHyperliquidFee,
+  createHyperliquidBuilderFeeAccumulator,
   createHyperliquidFeeAccumulator,
+  summarizeHyperliquidBuilderFees,
   summarizeHyperliquidFees,
 } from './hyperliquid-fees.js'
 
@@ -74,4 +77,29 @@ test('exact token totals survive numbers too large for the numeric USD field', (
   const result = summarize([{ fee: '1e400', feeToken: 'USDC' }])
   assert.equal(result.total_fees_usd, null)
   assert.deepEqual(result.fees_by_token, [{ fee_token: 'USDC', total_fees: `1${'0'.repeat(400)}` }])
+})
+
+test('builder fees ignore absent fills and sum present USDC builder fees separately', () => {
+  const totals = createHyperliquidBuilderFeeAccumulator()
+  accumulateHyperliquidBuilderFee(totals, { feeToken: 'USDC', builderFee: null })
+  accumulateHyperliquidBuilderFee(totals, { feeToken: 'USDC' })
+  accumulateHyperliquidBuilderFee(totals, { feeToken: 'USDC', builderFee: '0.25' })
+  accumulateHyperliquidBuilderFee(totals, { feeToken: 'USDC', builderFee: 1.5 })
+  accumulateHyperliquidBuilderFee(totals, { feeToken: 'USDC', builderFee: '0' })
+
+  const result = summarizeHyperliquidBuilderFees(totals)
+  assert.equal(result.builder_fees_usd, 1.75)
+  assert.equal(result.builder_fees_status, 'available')
+  assert.equal(result.builder_fee_fills, 2)
+  assert.deepEqual(result.builder_fees_by_token, [{ fee_token: 'USDC', total_fees: '1.75' }])
+})
+
+test('absent builder fees across all fills report zero with empty token breakdown', () => {
+  const totals = createHyperliquidBuilderFeeAccumulator()
+  accumulateHyperliquidBuilderFee(totals, { feeToken: 'USDC', builderFee: null })
+  const result = summarizeHyperliquidBuilderFees(totals)
+  assert.equal(result.builder_fees_usd, 0)
+  assert.equal(result.builder_fees_status, 'available')
+  assert.equal(result.builder_fee_fills, 0)
+  assert.deepEqual(result.builder_fees_by_token, [])
 })

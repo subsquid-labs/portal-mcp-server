@@ -445,6 +445,13 @@ export function registerQueryHyperliquidFillsTool(server: McpServer) {
 
       const formattedData = applyResponseFormat(page.pageItems, effectiveResponseFormat, 'hyperliquid_fills')
       const notices = getTimestampWindowNotices(resolvedBlocks)
+      if (effectiveResponseFormat === 'summary') {
+        notices.push(
+          userFilter?.length
+            ? 'Summary aggregates cover only the returned fill page, not the full window when more pages exist.'
+            : 'Summary aggregates cover only the returned fill page; total_volume_usd sums per-account fill notional across both counterparties (use taker_volume_usd for single-sided taker fills on this page, or portal_hyperliquid_get_analytics for full-window market volume).',
+        )
+      }
       if (requestedLimit > pageLimit) {
         notices.push(
           `Accepted the retained limit ${requestedLimit} for installed-client compatibility and returned a safe ${pageLimit}-row page. Continue with _pagination.next_cursor for older fills.`,
