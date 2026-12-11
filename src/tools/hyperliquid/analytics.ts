@@ -4,6 +4,15 @@ import { z } from 'zod'
 import { resolveDataset, validateBlockRange } from '../../cache/datasets.js'
 import { buildTableDescriptor } from '../../helpers/chart-metadata.js'
 import { ActionableError } from '../../helpers/errors.js'
+import {
+  EXACT_DECIMAL_ZERO,
+  type ExactDecimal,
+  addExactDecimals,
+  compareExactDecimals,
+  formatExactDecimal,
+  multiplyExactDecimals,
+  parseExactDecimal,
+} from '../../helpers/exact-decimal.js'
 import { formatNumber, formatPct, formatResult, formatUSD, shortenAddress } from '../../helpers/format.js'
 import { hashString53 } from '../../helpers/hash.js'
 import {
@@ -49,6 +58,14 @@ function toSeconds(ts: number): number {
   return ts
 }
 
+function compareStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+function exactToRoundedUsd(value: ExactDecimal): number {
+  return parseFloat(Number(formatExactDecimal(value)).toFixed(2))
+}
+
 const TOP_COINS = ['BTC', 'ETH', 'SOL', 'HYPE']
 const MAX_VOLUME_COINS = 12
 const MAX_TOP_TRADERS = 8
@@ -65,8 +82,11 @@ type HyperliquidCoinTotals = {
   unknownCrossedFills: number
   volume: number
   marketVolume: number
+  exactVolume: ExactDecimal
+  exactMarketVolume: ExactDecimal
   traders: Set<number>
   pnl: number
+  exactPnl: ExactDecimal
   fees: HyperliquidFeeAccumulator
   builderFees: HyperliquidBuilderFeeAccumulator
   longs: number
@@ -77,12 +97,21 @@ type HyperliquidCoinTotals = {
   liqVolume: null
 }
 
+type HyperliquidTraderTotals = {
+  fills: number
+  volume: number
+  pnl: number
+  exactVolume: ExactDecimal
+  exactPnl: ExactDecimal
+  coins: Set<string>
+}
+
 export type HyperliquidFillTotals = {
   traders: Set<number>
   allCoins: Set<string>
   dirCounts: Record<string, number>
   coinData: Map<string, HyperliquidCoinTotals>
-  traderData: Map<string, { fills: number; volume: number; pnl: number; coins: Set<string> }>
+  traderData: Map<string, HyperliquidTraderTotals>
   totalFills: number
   takerFills: number
   makerFills: number
@@ -124,6 +153,10 @@ export function createFillAccumulator(): HyperliquidFillTotals {
 export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<string, unknown>): void {
   const userKey = typeof fill.user === 'string' ? fill.user : undefined
   const coinKey = typeof fill.coin === 'string' ? fill.coin : 'unknown'
+  const exactPrice = parseExactDecimal(fill.px)
+  const exactSize = parseExactDecimal(fill.sz)
+  const exactNotional = exactPrice && exactSize ? multiplyExactDecimals(exactPrice, exactSize) : EXACT_DECIMAL_ZERO
+  const exactPnl = parseExactDecimal(fill.closedPnl) ?? EXACT_DECIMAL_ZERO
   const notional = Number(fill.px || 0) * Number(fill.sz || 0)
   const pnl = Number(fill.closedPnl || 0)
   const direction = typeof fill.dir === 'string' ? fill.dir : 'Unknown'
@@ -157,8 +190,11 @@ export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<strin
       unknownCrossedFills: 0,
       volume: 0,
       marketVolume: 0,
+      exactVolume: EXACT_DECIMAL_ZERO,
+      exactMarketVolume: EXACT_DECIMAL_ZERO,
       traders: new Set<number>(),
       pnl: 0,
+      exactPnl: EXACT_DECIMAL_ZERO,
       fees: createHyperliquidFeeAccumulator(),
       builderFees: createHyperliquidBuilderFeeAccumulator(),
       longs: 0,
@@ -174,6 +210,7 @@ export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<strin
   if (crossed === true) {
     cd.takerFills += 1
     cd.marketVolume += notional
+    cd.exactMarketVolume = addExactDecimals(cd.exactMarketVolume, exactNotional)
     if (direction === 'Open Long') cd.takerOpenLongVolume += notional
     if (direction === 'Open Short') cd.takerOpenShortVolume += notional
   } else if (crossed === false) {
@@ -182,8 +219,10 @@ export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<strin
     cd.unknownCrossedFills += 1
   }
   cd.volume += notional
+  cd.exactVolume = addExactDecimals(cd.exactVolume, exactNotional)
   if (userKey) cd.traders.add(hashString53(userKey))
   cd.pnl += pnl
+  cd.exactPnl = addExactDecimals(cd.exactPnl, exactPnl)
   accumulateHyperliquidFee(cd.fees, fill)
   accumulateHyperliquidBuilderFee(cd.builderFees, fill)
   if (direction === 'Open Long') cd.longs += 1
@@ -192,12 +231,21 @@ export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<strin
   if (userKey) {
     let td = totals.traderData.get(userKey)
     if (!td) {
-      td = { fills: 0, volume: 0, pnl: 0, coins: new Set() }
+      td = {
+        fills: 0,
+        volume: 0,
+        pnl: 0,
+        exactVolume: EXACT_DECIMAL_ZERO,
+        exactPnl: EXACT_DECIMAL_ZERO,
+        coins: new Set(),
+      }
       totals.traderData.set(userKey, td)
     }
     td.fills += 1
     td.volume += notional
     td.pnl += pnl
+    td.exactVolume = addExactDecimals(td.exactVolume, exactNotional)
+    td.exactPnl = addExactDecimals(td.exactPnl, exactPnl)
     if (coinKey) td.coins.add(coinKey)
   }
 }
@@ -918,13 +966,14 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
               coinCrossedAvailable,
             )
             return {
+              _sortVolume: coinCrossedAvailable ? d.exactMarketVolume : d.exactVolume,
               coin: c,
               fill_count: d.fills,
               matched_trades: coinCrossedAvailable ? d.takerFills : null,
-              volume_usd: coinCrossedAvailable ? parseFloat(d.marketVolume.toFixed(2)) : null,
-              fill_notional_usd: parseFloat(d.volume.toFixed(2)),
+              volume_usd: coinCrossedAvailable ? exactToRoundedUsd(d.exactMarketVolume) : null,
+              fill_notional_usd: exactToRoundedUsd(d.exactVolume),
               unique_traders: d.traders.size,
-              realized_pnl: parseFloat(d.pnl.toFixed(2)),
+              realized_pnl: exactToRoundedUsd(d.exactPnl),
               fees_usd: coinFees.total_fees_usd,
               fees_status: coinFees.fees_status,
               fees_by_token: coinFees.fees_by_token,
@@ -939,8 +988,8 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
               liquidation_volume_usd: null,
             }
           })
-          .sort((a, b) => (b.volume_usd ?? b.fill_notional_usd) - (a.volume_usd ?? a.fill_notional_usd))
-          .map((item, i) => {
+          .sort((a, b) => compareExactDecimals(b._sortVolume, a._sortVolume) || compareStrings(a.coin, b.coin))
+          .map(({ _sortVolume: _, ...item }, i) => {
             const basisVolume = item.volume_usd ?? item.fill_notional_usd
             return {
               rank: i + 1,
@@ -953,51 +1002,54 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
           })
 
         const topTraders = Array.from(traderData.entries())
-          .map(([user, d]) => ({
-            user,
-            fill_count: d.fills,
-            volume_usd: parseFloat(d.volume.toFixed(2)),
-            realized_pnl: parseFloat(d.pnl.toFixed(2)),
-            coins_traded: d.coins.size,
-          }))
-          .sort((a, b) => b.volume_usd - a.volume_usd)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            user_short: shortenAddress(item.user),
-            volume_formatted: formatUSD(item.volume_usd),
-            pnl_formatted: (item.realized_pnl >= 0 ? '+' : '') + formatUSD(item.realized_pnl),
-          }))
+          .sort((a, b) => compareExactDecimals(b[1].exactVolume, a[1].exactVolume) || compareStrings(a[0], b[0]))
+          .map(([user, d], i) => {
+            const volume_usd = exactToRoundedUsd(d.exactVolume)
+            const realized_pnl = exactToRoundedUsd(d.exactPnl)
+            return {
+              rank: i + 1,
+              user,
+              fill_count: d.fills,
+              volume_usd,
+              realized_pnl,
+              coins_traded: d.coins.size,
+              user_short: shortenAddress(user),
+              volume_formatted: formatUSD(volume_usd),
+              pnl_formatted: (realized_pnl >= 0 ? '+' : '') + formatUSD(realized_pnl),
+            }
+          })
 
         const topWinners = Array.from(traderData.entries())
-          .filter(([, trader]) => trader.pnl > 0)
-          .map(([user, d]) => ({
-            user,
-            realized_pnl: parseFloat(d.pnl.toFixed(2)),
-            volume_usd: parseFloat(d.volume.toFixed(2)),
-          }))
-          .sort((a, b) => b.realized_pnl - a.realized_pnl)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            user_short: shortenAddress(item.user),
-            pnl_formatted: '+' + formatUSD(item.realized_pnl),
-          }))
+          .filter(([, trader]) => trader.exactPnl.coefficient > 0n)
+          .sort((a, b) => compareExactDecimals(b[1].exactPnl, a[1].exactPnl) || compareStrings(a[0], b[0]))
+          .map(([user, d], i) => {
+            const realized_pnl = exactToRoundedUsd(d.exactPnl)
+            const volume_usd = exactToRoundedUsd(d.exactVolume)
+            return {
+              rank: i + 1,
+              user,
+              realized_pnl,
+              volume_usd,
+              user_short: shortenAddress(user),
+              pnl_formatted: '+' + formatUSD(realized_pnl),
+            }
+          })
 
         const topLosers = Array.from(traderData.entries())
-          .filter(([, trader]) => trader.pnl < 0)
-          .map(([user, d]) => ({
-            user,
-            realized_pnl: parseFloat(d.pnl.toFixed(2)),
-            volume_usd: parseFloat(d.volume.toFixed(2)),
-          }))
-          .sort((a, b) => a.realized_pnl - b.realized_pnl)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            user_short: shortenAddress(item.user),
-            pnl_formatted: formatUSD(item.realized_pnl),
-          }))
+          .filter(([, trader]) => trader.exactPnl.coefficient < 0n)
+          .sort((a, b) => compareExactDecimals(a[1].exactPnl, b[1].exactPnl) || compareStrings(a[0], b[0]))
+          .map(([user, d], i) => {
+            const realized_pnl = exactToRoundedUsd(d.exactPnl)
+            const volume_usd = exactToRoundedUsd(d.exactVolume)
+            return {
+              rank: i + 1,
+              user,
+              realized_pnl,
+              volume_usd,
+              user_short: shortenAddress(user),
+              pnl_formatted: formatUSD(realized_pnl),
+            }
+          })
 
         const volumePageSize = Math.min(section_limit ?? MAX_VOLUME_COINS, MAX_VOLUME_COINS)
         const traderPageSize = Math.min(section_limit ?? MAX_TOP_TRADERS, MAX_TOP_TRADERS)

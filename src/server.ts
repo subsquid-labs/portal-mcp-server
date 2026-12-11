@@ -320,7 +320,10 @@ function buildPortalServer(runtimeContext: RuntimeRequestContext, appEnabled: bo
             const cancelled = requestSignal?.aborted || error instanceof RequestCancelledError
             const status = cancelled ? 'cancelled' : 'tool_error'
             noteSlowCall(status)
-            const toolErrorResult = cancelled ? undefined : formatToolError(error, toolName)
+            const requestCursor = typeof toolArgs?.cursor === 'string' ? toolArgs.cursor : undefined
+            const toolErrorResult = cancelled
+              ? undefined
+              : formatToolError(error, toolName, requestCursor ? { cursor: requestCursor } : undefined)
             toolCallsTotal.inc({
               tool: toolName,
               status,

@@ -4,7 +4,9 @@ import { test } from 'node:test'
 import type { McpServer } from '@modelcontextprotocol/server'
 import type { z } from 'zod'
 
+import { clearDatasetCaches } from '../../cache/datasets.js'
 import { summarizeHyperliquidFees } from '../../helpers/hyperliquid-fees.js'
+import { clearTimeframeCaches } from '../../helpers/timeframe.js'
 import { accumulateFill, createFillAccumulator, registerHyperliquidAnalyticsTool } from './analytics.js'
 
 const fill = (over: Record<string, unknown> = {}) => ({
@@ -443,4 +445,192 @@ test('analytics preserves unavailable metrics and caches only the resolved block
     assert.equal(timeFiltered.overview.total_volume_usd, 200)
     assert.ok(timeFiltered._notices?.some((notice) => /inclusive of the start and end second/i.test(notice)))
   })
+})
+
+test('tied PnL and volume rankings stay deterministic across every cursor page even when fill order permutes', async (t) => {
+  clearDatasetCaches()
+  clearTimeframeCaches()
+  t.after(() => {
+    clearDatasetCaches()
+    clearTimeframeCaches()
+  })
+  type PagePayload = {
+    top_traders_by_volume: Array<{ user: string; rank: number; volume_usd: number }>
+    top_pnl_winners: Array<{ user: string; rank: number; realized_pnl: number }>
+    top_pnl_losers: Array<{ user: string; rank: number; realized_pnl: number }>
+    _pagination: { has_more: boolean; next_cursor?: string }
+  }
+  type ToolResult = { structuredContent: PagePayload }
+
+  let callTool: ((args: Record<string, unknown>) => Promise<ToolResult>) | undefined
+  const server = {
+    registerTool: (
+      _name: string,
+      config: { inputSchema: z.ZodType<Record<string, unknown>> },
+      handler: (args: Record<string, unknown>, context: unknown) => Promise<ToolResult>,
+    ) => {
+      callTool = (args) => handler(config.inputSchema.parse(args), {})
+    },
+  } as unknown as McpServer
+  registerHyperliquidAnalyticsTool(server)
+  assert.ok(callTool)
+
+  // Build 18 winners and 18 losers with heavy ties at the cent (including exact ties
+  // and sub-cent differences like 1.004 vs 1.001 that both round to 1.00) plus 2 zero-PnL traders.
+  const addr = (index: number) => `0x${index.toString(16).padStart(40, '0')}`
+  const expectedWinners: string[] = []
+  const expectedLosers: string[] = []
+  const expectedAllTraders: string[] = []
+  const baseFills: Record<string, unknown>[] = []
+
+  // Winners: 6 exact ties at 1.00, 6 sub-cent ties around 1.00 (1.001..1.004), 6 exact ties at 5.00
+  const winnerPnls = [
+    '5.00',
+    '5.00',
+    '5.00',
+    '5.00',
+    '5.00',
+    '5.00',
+    '1.004',
+    '1.003',
+    '1.002',
+    '1.001',
+    '1.001',
+    '1.001',
+    '1.00',
+    '1.00',
+    '1.00',
+    '1.00',
+    '1.00',
+    '1.00',
+  ]
+  winnerPnls.forEach((pnl, i) => {
+    const user = addr(100 + i)
+    expectedWinners.push(user)
+    expectedAllTraders.push(user)
+    // Split across two fills so summation order is exercised too.
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: pnl, crossed: true }))
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: '0', crossed: false }))
+  })
+
+  // Losers: 6 exact ties at -5.00, 6 sub-cent ties around -1.00, 6 exact ties at -1.00
+  const loserPnls = [
+    '-5.00',
+    '-5.00',
+    '-5.00',
+    '-5.00',
+    '-5.00',
+    '-5.00',
+    '-1.004',
+    '-1.003',
+    '-1.002',
+    '-1.001',
+    '-1.001',
+    '-1.001',
+    '-1.00',
+    '-1.00',
+    '-1.00',
+    '-1.00',
+    '-1.00',
+    '-1.00',
+  ]
+  loserPnls.forEach((pnl, i) => {
+    const user = addr(200 + i)
+    expectedLosers.push(user)
+    expectedAllTraders.push(user)
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: pnl, crossed: true }))
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: '0', crossed: false }))
+  })
+
+  // Two zero-PnL traders (exact sum = 0 across opposing fills)
+  for (let i = 0; i < 2; i += 1) {
+    const user = addr(300 + i)
+    expectedAllTraders.push(user)
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: '0.1', crossed: true }))
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: '0.2', crossed: true }))
+    baseFills.push(fill({ user, px: '100', sz: '1', closedPnl: '-0.3', crossed: false }))
+  }
+
+  let streamCalls = 0
+  const fromTs = 1_781_784_000
+  const toTs = 1_781_787_600
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 })
+    if (url.pathname === '/datasets') {
+      return json([{ dataset: 'hyperliquid-fills', aliases: [], metadata: { kind: 'hyperliquidFills' } }])
+    }
+    if (url.pathname.endsWith('/metadata')) return json({ start_block: 0 })
+    if (url.pathname.endsWith('/head') || url.pathname.endsWith('/finalized-head')) return json({ number: 20_000 })
+    if (url.pathname.includes('/timestamps/')) {
+      const ts = Number(url.pathname.split('/').at(-2))
+      return json({ block_number: 10_000 + (ts - fromTs) })
+    }
+    const query = JSON.parse(String(init?.body)) as { fromBlock: number; toBlock: number; fills?: unknown[] }
+    if (query.fills) {
+      streamCalls += 1
+      // Permute fill arrival order differently on every page call to simulate concurrent chunks.
+      const shift = (streamCalls * 7) % baseFills.length
+      const permuted =
+        streamCalls % 2 === 0
+          ? [...baseFills.slice(shift), ...baseFills.slice(0, shift)].reverse()
+          : [...baseFills.slice(shift), ...baseFills.slice(0, shift)]
+      return json({
+        header: { number: query.toBlock, timestamp: (fromTs + (query.toBlock - 10_000)) * 1000 },
+        fills: permuted,
+      })
+    }
+    const blocks = Array.from({ length: query.toBlock - query.fromBlock + 1 }, (_, i) => {
+      const number = query.fromBlock + i
+      return { header: { number, timestamp: (fromTs + (number - 10_000)) * 1000 } }
+    })
+    return new Response(`${blocks.map((block) => JSON.stringify(block)).join('\n')}\n`)
+  })
+
+  const seenWinners: string[] = []
+  const seenLosers: string[] = []
+  const seenTraders: string[] = []
+  let cursor: string | undefined
+  let pages = 0
+
+  do {
+    const result = (
+      await callTool(
+        cursor
+          ? { cursor }
+          : {
+              network: 'hyperliquid-fills',
+              coin: ['TIED_PNL'],
+              from_timestamp: fromTs,
+              to_timestamp: toTs,
+              section_limit: 5,
+              response_format: 'full',
+            },
+      )
+    ).structuredContent
+    pages += 1
+    seenWinners.push(...result.top_pnl_winners.map((row) => row.user))
+    seenLosers.push(...result.top_pnl_losers.map((row) => row.user))
+    seenTraders.push(...result.top_traders_by_volume.map((row) => row.user))
+    cursor = result._pagination.has_more ? result._pagination.next_cursor : undefined
+    assert.ok(pages <= 20, 'cursor walk should terminate cleanly')
+  } while (cursor)
+
+  assert.equal(seenWinners.length, expectedWinners.length, 'every winner must appear once across cursor pages')
+  assert.equal(new Set(seenWinners).size, expectedWinners.length, 'no winner may be repeated across pages')
+  assert.deepEqual([...seenWinners].sort(), [...expectedWinners].sort())
+
+  assert.equal(seenLosers.length, expectedLosers.length, 'every loser must appear once across cursor pages')
+  assert.equal(new Set(seenLosers).size, expectedLosers.length, 'no loser may be repeated across pages')
+  assert.deepEqual([...seenLosers].sort(), [...expectedLosers].sort())
+
+  assert.equal(seenTraders.length, expectedAllTraders.length, 'every trader must appear once in volume ranking')
+  assert.equal(new Set(seenTraders).size, expectedAllTraders.length, 'no trader may be repeated in volume ranking')
+  assert.deepEqual([...seenTraders].sort(), [...expectedAllTraders].sort())
+
+  // Sub-cent ordering: 1.004 (addr 106) precedes 1.003 (107) precedes 1.002 (108) precedes 1.001 (109, 110, 111)
+  assert.deepEqual(seenWinners.slice(6, 12), [addr(106), addr(107), addr(108), addr(109), addr(110), addr(111)])
+  // Exact-tie ordering breaks ascending by user address
+  assert.deepEqual(seenWinners.slice(0, 6), [addr(100), addr(101), addr(102), addr(103), addr(104), addr(105)])
+  assert.deepEqual(seenLosers.slice(6, 12), [addr(206), addr(207), addr(208), addr(209), addr(210), addr(211)])
 })

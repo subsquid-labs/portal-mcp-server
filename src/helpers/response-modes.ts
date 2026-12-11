@@ -289,7 +289,7 @@ export function summarizeHyperliquidFills(fills: any[]): any {
     byCoin.set(coin, (byCoin.get(coin) || 0) + notional)
   })
   const topCoins = Array.from(byCoin.entries())
-    .sort((a, b) => b[1] - a[1])
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .slice(0, 10)
     .map(([coin, volume]) => ({ coin, volume_usd: parseFloat(volume.toFixed(2)) }))
 

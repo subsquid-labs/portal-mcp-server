@@ -349,7 +349,10 @@ export function registerGetTopContractsTool(server: McpServer) {
               sample_transactions: include_details ? data.samples : undefined,
             }
           })
-          .sort((a, b) => b.transaction_count - a.transaction_count)
+          .sort(
+            (a, b) =>
+              b.transaction_count - a.transaction_count || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0),
+          )
           .map((contract, index) => ({
             rank: index + 1,
             ...contract,

@@ -1403,7 +1403,10 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
 
         const topContracts = Array.from(contractTotals.entries())
           .map(([address, count]) => ({ address, transaction_count: count }))
-          .sort((a, b) => b.transaction_count - a.transaction_count)
+          .sort(
+            (a, b) =>
+              b.transaction_count - a.transaction_count || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0),
+          )
           .slice(0, group_limit)
           .map((item, index) => ({ rank: index + 1, ...item }))
 

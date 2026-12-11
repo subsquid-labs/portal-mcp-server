@@ -844,7 +844,11 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                 share: formatPct((data.calls / totalInstructions) * 100),
                 avg_compute_units: Math.round(data.computeUnits / data.calls),
               }))
-              .sort((a, b) => b.instruction_count - a.instruction_count)
+              .sort(
+                (a, b) =>
+                  b.instruction_count - a.instruction_count ||
+                  (a.program_id < b.program_id ? -1 : a.program_id > b.program_id ? 1 : 0),
+              )
               .map((item, i) => ({ rank: i + 1, ...item }))
 
             const { pageItems, hasMore, nextOffset } = paginateOffsetItems(

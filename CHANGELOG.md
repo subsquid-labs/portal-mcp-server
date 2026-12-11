@@ -4,7 +4,7 @@
 
 ## [0.8.8] - Unreleased
 
-Hyperliquid analytics, candles, time series, wallet summaries, and timestamp lookups now deduplicate market trading volume to single-sided taker trades, report taker opening notional bias and builder fees explicitly, map Hyperliquid sell sides accurately, and send Unix seconds to Portal timestamp lookups.
+Hyperliquid analytics, candles, time series, wallet summaries, and timestamp lookups now deduplicate market trading volume to single-sided taker trades, report taker opening notional bias and builder fees explicitly, map Hyperliquid sell sides accurately, send Unix seconds to Portal timestamp lookups, keep cursor-paged rankings deterministic across ties, and stop reporting `has_more: false` on tool errors.
 
 ### Fixes
 
@@ -12,6 +12,8 @@ Hyperliquid analytics, candles, time series, wallet summaries, and timestamp loo
 - **Hyperliquid directional bias, builder fees, and liquidation notice.** `portal_hyperliquid_get_analytics` now computes `long_short_ratio` from taker opening USD notional (`Open Long` vs `Open Short` where `crossed=true`) so passive maker fills do not invert directional labels, exposes the unweighted all-rows count ratio separately in `open_fill_count_ratio`, tracks `builderFee` separately in `builder_fees_usd` / `builder_fees_by_token`, and clarifies in the liquidation notice that Portal fills omit Hyperliquid liquidation metadata needed to distinguish market liquidations from ordinary closes.
 - **Hyperliquid timestamp filtering and lookup units.** `portal_hyperliquid_get_analytics` now filters explicit `from_timestamp` / `to_timestamp` windows against `fill.time` and discloses inclusive-second semantics. `timestampToBlock` now sends Unix seconds (instead of milliseconds) to Portal's `/timestamps/{ts}/block` endpoint for `hyperliquid-fills` and `tron-mainnet`, avoiding 404 fallbacks on every lookup.
 - **Hyperliquid wallet movement direction and schema resource.** `portal_get_wallet_summary` now maps Hyperliquid ask side `'A'` to `direction: "out"` and bid side `'B'` to `direction: "in"` instead of labelling all fills `'in'`. `sqd://schema/hyperliquid` now lists all 20 accepted `hyperliquid-fills` fields, adding `cloid`, `builder`, and `twapId`.
+- **Deterministic tie-breaking on ranked cursor pages.** `portal_hyperliquid_get_analytics` now sums per-trader and per-coin volume and realized PnL in exact decimals, sorts all ranked sections (`volume_by_coin`, `top_traders_by_volume`, `top_pnl_winners`, `top_pnl_losers`) on unrounded values with a deterministic `coin` / `user` tiebreak before rounding for display, and applies deterministic tiebreaks to ranked sections in `portal_solana_get_analytics`, `portal_evm_get_analytics`, `portal_get_time_series`, `portal_get_wallet_summary`, and `portal_hyperliquid_query_fills` summaries so tied rows cannot repeat or drop across cursor page boundaries.
+- **Honest pagination metadata on tool errors.** `formatToolError` now reports `_pagination: { kind: "not_applicable" }` instead of `{ has_more: false }`, so a transient `429` or `529` error mid-walk never tells an agent the result set is exhausted. When a retryable error occurs on a call that passed a `cursor`, the error echoes `_pagination.retry_cursor` and includes an executable retry action with that cursor.
 
 **Full Changelog**: https://github.com/subsquid-labs/portal-mcp-server/compare/v0.8.7...v0.8.8
 

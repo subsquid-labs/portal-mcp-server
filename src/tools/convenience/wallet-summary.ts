@@ -3918,7 +3918,10 @@ async function buildNonEvmWalletSummary(params: {
     return acc
   }, {})
   const coinFlows = Array.from(byCoin.entries())
-    .sort((left, right) => compareExactDecimals(right[1], left[1]))
+    .sort(
+      (left, right) =>
+        compareExactDecimals(right[1], left[1]) || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0),
+    )
     .map(([coin, volume]) =>
       buildSimpleAssetFlow({
         assetType: 'hyperliquid_coin',
@@ -4007,7 +4010,10 @@ async function buildNonEvmWalletSummary(params: {
         assets: {
           traded_coin_count: byCoin.size,
           volume_by_coin: Array.from(byCoin.entries())
-            .sort((left, right) => compareExactDecimals(right[1], left[1]))
+            .sort(
+              (left, right) =>
+                compareExactDecimals(right[1], left[1]) || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0),
+            )
             .map(([coin, volume]) => ({ coin, volume_usd: formatExactDecimal(volume) })),
         },
         hyperliquid: {
