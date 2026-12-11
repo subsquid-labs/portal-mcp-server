@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.8.8] - Unreleased
+## [0.8.8] - 2026-12-11
 
 Hyperliquid analytics, candles, time series, wallet summaries, and timestamp lookups now deduplicate market trading volume to single-sided taker trades, report taker opening notional bias and builder fees explicitly, map Hyperliquid sell sides accurately, send Unix seconds to Portal timestamp lookups, keep cursor-paged rankings deterministic across ties, and stop reporting `has_more: false` on tool errors.
 
