@@ -350,12 +350,20 @@ export async function computeSolanaTimeSeries({
     throw new Error('No data available for this time period')
   }
 
+  const observedWindowStartTimestamp = resolvedWindow.from_lookup?.block_timestamp ?? firstObservedTimestamp
   const unit = UNIT_BY_METRIC[metric]
   let timeSeries = buckets
     .map((data, bucketIndex) => {
       const bucketTimestamp = seriesStartTimestamp + bucketIndex * intervalSeconds
       const bucketEndTimestamp = Math.min(endTimestamp, bucketTimestamp + intervalSeconds)
-      const effectiveIntervalSeconds = Math.max(1, bucketEndTimestamp - bucketTimestamp)
+      const effectiveBucketStart =
+        bucketIndex === 0 &&
+        observedWindowStartTimestamp !== undefined &&
+        observedWindowStartTimestamp > bucketTimestamp &&
+        observedWindowStartTimestamp < bucketEndTimestamp
+          ? observedWindowStartTimestamp
+          : bucketTimestamp
+      const effectiveIntervalSeconds = Math.max(1, bucketEndTimestamp - effectiveBucketStart)
 
       let value: number
       switch (metric) {

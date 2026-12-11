@@ -944,4 +944,92 @@ describe('Portal exponential retry and rate-limit handling', () => {
     assert.equal(cancelled, true)
     assert.ok(chunksPulled <= 3, `should stop pulling chunks once error preview cap is reached, pulled ${chunksPulled}`)
   })
+
+  it('classifies Portal structured 403 auth/permission errors and non-retryable api_error envelopes', async () => {
+    const paymentRequired = parsePortalError(
+      403,
+      JSON.stringify({
+        error: {
+          type: 'permission_error',
+          code: 'payment_required',
+          message: "Payment required: this key's organization has an unpaid invoice.",
+        },
+      }),
+    )
+    assert.equal(paymentRequired.code, 'permission_error')
+    assert.equal(paymentRequired.retryable, false)
+    assert.ok(paymentRequired.suggestions.some((s) => s.includes('https://portal.sqd.dev/app')))
+
+    const revoked = parsePortalError(
+      403,
+      JSON.stringify({
+        error: { type: 'authentication_error', code: 'revoked_credential', message: 'Key revoked' },
+      }),
+    )
+    assert.equal(revoked.code, 'authentication_error')
+    assert.equal(revoked.retryable, false)
+
+    const apiError = parsePortalError(
+      500,
+      JSON.stringify({
+        error: {
+          type: 'api_error',
+          code: 'worker_failure',
+          message: 'Worker returned invalid block',
+          request_id: '0198c3f1-test',
+        },
+      }),
+    )
+    assert.equal(apiError.code, 'upstream_error')
+    assert.equal(apiError.retryable, false)
+    assert.equal(apiError.context?.request_id, '0198c3f1-test')
+
+    const availability = parsePortalError(
+      502,
+      JSON.stringify({
+        error: { type: 'availability_error', code: 'upstream_unavailable', message: 'Data source down' },
+      }),
+      undefined,
+      { retryAfterMs: 3_000 },
+    )
+    assert.equal(availability.code, 'upstream_unavailable')
+    assert.equal(availability.retryable, true)
+    assert.equal(availability.retryAfterMs, 3_000)
+
+    let calls = 0
+    globalThis.fetch = async () => {
+      calls++
+      return new Response(
+        JSON.stringify({
+          error: { type: 'api_error', code: 'internal_error', message: 'Invariant violated', request_id: 'req-1' },
+        }),
+        { status: 500, headers: { 'x-request-id': 'req-1' } },
+      )
+    }
+    await assert.rejects(
+      portalFetch('https://portal.sqd.dev/datasets/ethereum-mainnet/head', { retries: 3 }),
+      (error: unknown) => error instanceof ActionableError && error.retryable === false,
+    )
+    assert.equal(calls, 1, 'Portal api_error must fail immediately without retrying')
+  })
+
+  it('sends PORTAL_API_KEY only to the configured Portal origin', async () => {
+    const previousKey = process.env.PORTAL_API_KEY
+    process.env.PORTAL_API_KEY = 'test-portal-api-key'
+    const authHeaders: Array<{ url: string; auth: string | null }> = []
+    try {
+      globalThis.fetch = async (input, init) => {
+        const headers = new Headers(init?.headers)
+        authHeaders.push({ url: String(input), auth: headers.get('authorization') })
+        return Response.json({ number: 1, hash: '0x1' })
+      }
+      await portalFetch('https://portal.sqd.dev/datasets/ethereum-mainnet/head', { retries: 0 })
+      await portalFetch('https://other.example/datasets/ethereum-mainnet/head', { retries: 0 })
+    } finally {
+      if (previousKey === undefined) delete process.env.PORTAL_API_KEY
+      else process.env.PORTAL_API_KEY = previousKey
+    }
+    assert.equal(authHeaders[0]?.auth, 'Bearer test-portal-api-key')
+    assert.equal(authHeaders[1]?.auth, null)
+  })
 })

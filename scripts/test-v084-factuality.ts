@@ -245,7 +245,7 @@ function assertExactAssetQuantities() {
   })
   assert(
     hyperliquid.px === '78641' &&
-      hyperliquid.price_unit === 'USD per base asset' &&
+      hyperliquid.price_unit === 'quote asset per base asset' &&
       hyperliquid.sz === '0.00042' &&
       hyperliquid.size_unit === 'BTC' &&
       hyperliquid.fee === '0.000001' &&
@@ -908,7 +908,10 @@ async function assertLiveAggregateAndOhlcParity() {
           type: 'hyperliquidFills',
           fromBlock: fixedData.summary.from_block,
           toBlock: fixedData.summary.to_block,
-          fields: { block: { number: true, timestamp: true }, fill: { time: true, px: true, sz: true } },
+          fields: {
+            block: { number: true, timestamp: true },
+            fill: { time: true, px: true, sz: true, crossed: true },
+          },
           fills: [{ coin: ['BTC'] }],
         }),
       },
@@ -931,7 +934,8 @@ async function assertLiveAggregateAndOhlcParity() {
         )
       })
     const directFillCount = directValidFills.length
-    const directNotional = directValidFills.reduce((sum, fill) => {
+    const directTakerFills = directValidFills.filter((fill) => fill.crossed === true)
+    const directNotional = directTakerFills.reduce((sum, fill) => {
       const price = parseExactDecimal(fill.px)
       const size = parseExactDecimal(fill.sz)
       return price && size ? addExactDecimals(sum, multiplyExactDecimals(price, size)) : sum
@@ -941,8 +945,12 @@ async function assertLiveAggregateAndOhlcParity() {
       `Hyperliquid candle fill total ${fixedData.summary.total_fills} must equal direct Portal ${directFillCount}`,
     )
     assert(
+      fixedData.summary.total_trades === directTakerFills.length,
+      `Hyperliquid candle trade total ${fixedData.summary.total_trades} must equal direct Portal taker count ${directTakerFills.length}`,
+    )
+    assert(
       fixedData.summary.total_volume === formatExactDecimal(directNotional),
-      'Hyperliquid candle notional volume must equal the exact price-times-size sum from direct Portal rows',
+      'Hyperliquid candle notional volume must equal the exact single-sided taker price-times-size sum from direct Portal rows',
     )
     assert(
       fixedData.summary.total_volume === sumDecimalStrings(fixedData.ohlc.map((candle: any) => String(candle.volume))),
@@ -984,6 +992,11 @@ async function assertLiveAggregateAndOhlcParity() {
     assert(
       (previousWindow.data?.ohlc ?? []).every((candle: any) => candle.timestamp % 300 === 0),
       'Hyperliquid continuation candles must stay aligned to the requested interval grid',
+    )
+    const page1Timestamps = new Set((nonMultipleWindow.data?.ohlc ?? []).map((candle: any) => candle.timestamp))
+    assert(
+      (previousWindow.data?.ohlc ?? []).every((candle: any) => !page1Timestamps.has(candle.timestamp)),
+      'Hyperliquid continuation candles must not duplicate partial-bucket timestamps from the previous page',
     )
     assert(
       previousWindow.data?.summary?.total_fills > 0,
@@ -1041,9 +1054,9 @@ async function assertLiveAggregateAndOhlcParity() {
       'Hyperliquid time-series tables must not label fill presence as block or bucket counts',
     )
     assert(
-      hyperliquidSeries.data?.metric_definition?.aggregation === 'sum_price_times_size_per_bucket' &&
+      hyperliquidSeries.data?.metric_definition?.aggregation === 'sum_single_sided_taker_price_times_size_per_bucket' &&
         hyperliquidSeries.data.metric_definition.unit === 'USD',
-      'Hyperliquid volume rows must declare their unit and exact aggregation',
+      'Hyperliquid volume rows must declare their unit and exact single-sided taker aggregation',
     )
     const seriesSummary = hyperliquidSeries.data.summary
     const fixedSeries = await callToolWithRetry(

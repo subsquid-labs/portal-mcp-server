@@ -134,6 +134,8 @@ const BOUNDED_ERROR_CODES = new Set<ToolErrorCode>([
   'invalid_cursor',
   'unknown_network',
   'unsupported_operation',
+  'authentication_error',
+  'permission_error',
   'not_found',
   'no_data',
   'incomplete_result',

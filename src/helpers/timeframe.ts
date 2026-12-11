@@ -915,6 +915,13 @@ async function refineTimestampBoundary(params: {
   throw new Error(`Could not verify ${boundary} timestamp boundary for ${dataset}`)
 }
 
+const SOLANA_MAINNET_TIMESTAMP_MODEL_END_SLOT = 78_530_776
+
+function isSolanaMainnetDataset(dataset: string): boolean {
+  const normalized = dataset.toLowerCase()
+  return normalized === 'solana-mainnet' || normalized === 'solana-beta'
+}
+
 function isTransientRateLimitError(error: unknown): boolean {
   return error instanceof ActionableError && (error.code === 'rate_limited' || error.code === 'overloaded')
 }
@@ -1001,12 +1008,48 @@ export async function resolveBlockAtTimestamp(
 
   try {
     let blockNumber: number
+    let fromPortalTimestampLookup = false
     try {
       blockNumber = await timestampToBlock(dataset, parsed.timestamp)
+      fromPortalTimestampLookup = true
     } catch (error) {
       if (error instanceof RequestCancelledError) throw error
       const estimatedOffset = Math.round((headTimestamp - parsed.timestamp) / blockTime)
       blockNumber = Math.max(metadata.start_block, headBlock - estimatedOffset)
+    }
+
+    /* Portal v0.17.4 serves early Solana mainnet (< slot 78,530,776, May 2021)
+       from a vote-anchored block-time model because recorded slot timestamps are
+       missing before slot 39,824,214 and lag wall-clock time by up to 34 hours
+       below slot 78,530,776. Keep Portal's model slot instead of refining
+       against lagged or absent recorded slot timestamps. */
+    if (
+      fromPortalTimestampLookup &&
+      isSolanaMainnetDataset(dataset) &&
+      blockNumber < SOLANA_MAINNET_TIMESTAMP_MODEL_END_SLOT
+    ) {
+      let resolvedSlot = Math.max(metadata.start_block, Math.min(headBlock, blockNumber))
+      if (boundary === 'to') {
+        try {
+          const nextSecondSlot = await timestampToBlock(dataset, parsed.timestamp + 1)
+          if (nextSecondSlot > resolvedSlot) {
+            resolvedSlot = Math.max(metadata.start_block, Math.min(headBlock, nextSecondSlot - 1))
+          }
+        } catch (error) {
+          if (error instanceof RequestCancelledError) throw error
+        }
+      }
+      return {
+        ...parsed,
+        block_number: resolvedSlot,
+        boundary,
+        dataset,
+        resolution: 'verified_boundary',
+        timestamp_human: formatTimestamp(parsed.timestamp),
+        head_block_number: headBlock,
+        head_timestamp: headTimestamp,
+        head_timestamp_human: formatTimestamp(headTimestamp),
+      }
     }
 
     const verified = await refineTimestampBoundary({

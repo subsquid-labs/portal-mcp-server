@@ -383,4 +383,32 @@ describe('timestampToBlock units', () => {
     assert.ok(requestedUrls[0].endsWith('/datasets/hyperliquid-fills/timestamps/1781784000/block'))
     assert.ok(requestedUrls[1].endsWith('/datasets/tron-mainnet/timestamps/1781784000/block'))
   })
+
+  it('keeps Portal block-time model slots for early Solana mainnet without drifting on lagged recorded timestamps', async () => {
+    let streamCalls = 0
+    globalThis.fetch = async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/head')) return Response.json({ number: 350_000_000, hash: '0xsol' })
+      if (url.endsWith('/metadata')) return Response.json({ start_block: 0 })
+      if (url.endsWith('/timestamps/1609459200/block')) return Response.json({ block_number: 58_456_832 })
+      if (url.endsWith('/timestamps/1609459201/block')) return Response.json({ block_number: 58_456_835 })
+      if (url.endsWith('/stream')) {
+        streamCalls++
+        const query = JSON.parse(String(init?.body))
+        if (query.fromBlock === 350_000_000) {
+          return new Response(JSON.stringify({ header: { number: 350_000_000, timestamp: 1_780_000_000 } }) + '\n')
+        }
+        throw new Error(`Should not refine early Solana model slot via stream (requested ${query.fromBlock})`)
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const from = await resolveBlockAtTimestamp('solana-mainnet', 1_609_459_200, { boundary: 'from' })
+    const to = await resolveBlockAtTimestamp('solana-mainnet', 1_609_459_200, { boundary: 'to' })
+    assert.equal(from.block_number, 58_456_832)
+    assert.equal(from.resolution, 'verified_boundary')
+    assert.equal(to.block_number, 58_456_834)
+    assert.equal(to.resolution, 'verified_boundary')
+    assert.equal(streamCalls, 1, 'should only fetch head timestamp, not refine model slots')
+  })
 })

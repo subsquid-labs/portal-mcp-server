@@ -982,7 +982,6 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
               ...coinBuilderFees,
               long_short_ratio: coinBias.ratio,
               long_short_label: coinBias.label,
-              long_short_basis: coinBias.basis,
               open_fill_count_ratio: d.shorts > 0 ? parseFloat((d.longs / d.shorts).toFixed(3)) : null,
               liquidation_count: d.liquidations,
               liquidation_volume_usd: null,

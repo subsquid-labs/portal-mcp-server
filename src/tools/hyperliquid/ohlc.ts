@@ -603,8 +603,7 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           : {}),
         ...(latestTimestamp > 0 ? { lastObservedTimestamp: latestTimestamp } : {}),
       })
-      const continuationEndExclusive =
-        requestedWindowStartTimestamp > 0 ? requestedWindowStartTimestamp : seriesStartTimestamp
+      const continuationEndExclusive = seriesStartTimestamp
       const continuationSpanSeconds = Math.max(intervalSeconds, seriesEndExclusive - seriesStartTimestamp)
       const nextCursor =
         continuationEndExclusive > 0
@@ -692,7 +691,7 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
       )
       if (requestedWindowStartTimestamp > seriesStartTimestamp) {
         notices.push(
-          'The first candle covers only the portion of its interval starting at requested_window_start_timestamp. Continue with _pagination.next_cursor for fills earlier in that interval.',
+          'The first candle covers only the portion of its interval starting at requested_window_start_timestamp. Pass an interval-aligned from_timestamp to include earlier fills in that candle; _pagination.next_cursor continues with earlier full intervals before window_start_timestamp.',
         )
       }
       if (!finalBucketComplete) {

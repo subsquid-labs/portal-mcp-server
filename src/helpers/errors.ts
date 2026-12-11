@@ -249,6 +249,8 @@ export type ToolErrorCode =
   | 'invalid_cursor'
   | 'unknown_network'
   | 'unsupported_operation'
+  | 'authentication_error'
+  | 'permission_error'
   | 'not_found'
   | 'no_data'
   | 'incomplete_result'
@@ -460,6 +462,34 @@ export function describeToolError(error: unknown): ToolErrorDescriptor {
   }
 }
 
+type PortalErrorEnvelope = {
+  type?: string
+  code?: string
+  message?: string
+  param?: string
+  request_id?: string
+}
+
+function parsePortalErrorEnvelope(errorText: string): PortalErrorEnvelope | undefined {
+  const trimmed = errorText.trim()
+  if (!trimmed.startsWith('{')) return undefined
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!isRecord(parsed) || !isRecord(parsed.error)) return undefined
+    const err = parsed.error
+    const envelope: PortalErrorEnvelope = {
+      ...(typeof err.type === 'string' && err.type ? { type: err.type } : {}),
+      ...(typeof err.code === 'string' && err.code ? { code: err.code } : {}),
+      ...(typeof err.message === 'string' && err.message ? { message: err.message } : {}),
+      ...(typeof err.param === 'string' && err.param ? { param: err.param } : {}),
+      ...(typeof err.request_id === 'string' && err.request_id ? { request_id: err.request_id } : {}),
+    }
+    return Object.keys(envelope).length > 0 ? envelope : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Parse Portal API error and provide actionable suggestions
  */
@@ -467,10 +497,15 @@ export function parsePortalError(
   status: number,
   errorText: string,
   context?: { url?: string; query?: unknown },
-  options?: { retryAfterMs?: number },
+  options?: { retryAfterMs?: number; requestId?: string },
 ): ActionableError {
   const suggestions: string[] = []
   let message = `Portal API Error (${status})`
+  const envelope = parsePortalErrorEnvelope(errorText)
+  const portalType = envelope?.type
+  const portalCode = envelope?.code
+  const portalDetail = envelope?.message ?? errorText
+  const requestId = envelope?.request_id ?? options?.requestId
   const explicitRetryAfterMs =
     typeof options?.retryAfterMs === 'number' && Number.isFinite(options.retryAfterMs) && options.retryAfterMs >= 0
       ? Math.round(options.retryAfterMs)
@@ -482,46 +517,62 @@ export function parsePortalError(
       (status >= 500 && status !== 501 && status !== 505) || status === 408 || status === 409 || status === 429,
     ...(explicitRetryAfterMs !== undefined ? { retryAfterMs: explicitRetryAfterMs } : {}),
   }
+  const enrichedContext: Record<string, unknown> | undefined =
+    context || portalType || portalCode || envelope?.param || requestId
+      ? {
+          ...(context ?? {}),
+          ...(portalType ? { portal_error_type: portalType } : {}),
+          ...(portalCode ? { portal_error_code: portalCode } : {}),
+          ...(envelope?.param ? { param: envelope.param } : {}),
+          ...(requestId ? { request_id: requestId } : {}),
+        }
+      : undefined
   const upstreamOverloaded =
     status === 529 ||
+    portalType === 'rate_limit_error' ||
+    portalCode === 'overloaded' ||
     /\"type\"\s*:\s*\"rate_limit_error\"|\"code\"\s*:\s*\"overloaded\"|service is overloaded/i.test(errorText)
 
   // 400 Bad Request - Parse detailed error
   if (status === 400) {
-    message = `Invalid request: ${errorText}`
+    message = `Invalid request: ${portalDetail}`
     metadata = { code: 'invalid_request', origin: 'client_input', retryable: false }
 
-    if (errorText.includes('unknown field')) {
-      const fieldMatch = errorText.match(/unknown field `(\w+)`/)
+    if (envelope?.param) {
+      suggestions.push(`Check the '${envelope.param}' parameter in your request`)
+    }
+
+    if (portalDetail.includes('unknown field')) {
+      const fieldMatch = portalDetail.match(/unknown field `(\w+)`/)
       if (fieldMatch) {
         suggestions.push(`Remove the unsupported field '${fieldMatch[1]}' from your query`)
         suggestions.push('Check the Portal API documentation for valid field names')
       }
     }
 
-    if (errorText.includes('missing field')) {
-      const fieldMatch = errorText.match(/missing field '(\w+)'/)
+    if (portalDetail.includes('missing field')) {
+      const fieldMatch = portalDetail.match(/missing field '(\w+)'/)
       if (fieldMatch) {
         suggestions.push(`Add the required field '${fieldMatch[1]}' to your query`)
       }
     }
 
-    if (errorText.includes('fromBlock')) {
+    if (portalDetail.includes('fromBlock')) {
       suggestions.push('Ensure fromBlock is a valid block number (integer)')
       suggestions.push('Use portal_get_head to find the latest block')
     }
 
-    if (errorText.includes('toBlock')) {
+    if (portalDetail.includes('toBlock')) {
       suggestions.push('Ensure toBlock >= fromBlock')
       suggestions.push('Use portal_get_head to find the latest block')
     }
 
-    if (errorText.includes('invalid address')) {
+    if (portalDetail.includes('invalid address')) {
       suggestions.push("Use lowercase hex addresses (e.g., '0xabc...')")
       suggestions.push('Ensure addresses are 42 characters long (0x + 40 hex digits)')
     }
 
-    if (errorText.includes('invalid topic')) {
+    if (portalDetail.includes('invalid topic')) {
       suggestions.push("Use 32-byte hex topics (e.g., '0x' + 64 hex digits)")
       suggestions.push('Ensure topic0, topic1, etc. are correctly formatted')
     }
@@ -534,9 +585,50 @@ export function parsePortalError(
     }
   }
 
+  // 403 Authentication / Permission Error (Portal authorization taxonomy)
+  if (status === 403 || portalType === 'authentication_error' || portalType === 'permission_error') {
+    const isPermission =
+      portalType === 'permission_error' ||
+      portalCode === 'payment_required' ||
+      portalCode === 'portal_not_allowed' ||
+      portalCode === 'dataset_not_allowed'
+    metadata = {
+      code: isPermission ? 'permission_error' : 'authentication_error',
+      origin: 'upstream',
+      retryable: false,
+    }
+    if (portalCode === 'payment_required') {
+      message = 'Payment required: the Portal API key organization has access paused over an unpaid invoice'
+      suggestions.push('Pay the outstanding invoice or update billing at https://portal.sqd.dev/app')
+      suggestions.push('The same API key works again unchanged once the invoice is paid')
+    } else if (portalCode === 'dataset_not_allowed') {
+      message = 'Portal API key does not have permission to query this dataset'
+      suggestions.push('Check the dataset scope configured for your Portal API key')
+      suggestions.push('Use portal_list_networks to pick a dataset covered by your key')
+    } else if (portalCode === 'portal_not_allowed') {
+      message = 'Portal API key is not valid for this Portal endpoint'
+      suggestions.push('Verify PORTAL_URL matches the Portal environment that issued the key')
+    } else if (portalCode === 'revoked_credential') {
+      message = 'Portal API key has been revoked'
+      suggestions.push('Generate a new API key and update PORTAL_API_KEY')
+    } else if (portalCode === 'expired_credential') {
+      message = 'Portal API key has expired'
+      suggestions.push('Generate a new API key and update PORTAL_API_KEY')
+    } else if (portalCode === 'missing_credential') {
+      message = 'Portal requires an API key, but none was provided'
+      suggestions.push('Configure PORTAL_API_KEY (or SQD_PORTAL_API_KEY) with a valid Portal API key')
+    } else if (portalCode === 'invalid_credential') {
+      message = 'Portal API key is invalid'
+      suggestions.push('Verify PORTAL_API_KEY is complete and matches an active key for this Portal')
+    } else {
+      message = portalDetail ? `Portal authorization error (403): ${portalDetail}` : 'Portal authorization error (403)'
+      suggestions.push('Verify your Portal API key and its permissions for this endpoint and dataset')
+    }
+  }
+
   // 404 Not Found
   if (status === 404) {
-    message = `Resource not found: ${errorText}`
+    message = `Resource not found: ${portalDetail}`
     metadata = { code: 'not_found', origin: 'upstream', retryable: false }
 
     if (context?.url && String(context.url).includes('/timestamps/')) {
@@ -562,9 +654,16 @@ export function parsePortalError(
     }
   }
 
+  // 405 Method Not Allowed
+  if (status === 405 || portalCode === 'method_not_allowed') {
+    message = portalDetail ? `Method not allowed (405): ${portalDetail}` : 'Method not allowed (405)'
+    metadata = { code: 'invalid_request', origin: 'client_input', retryable: false }
+    suggestions.push('Verify the Portal endpoint path and HTTP method')
+  }
+
   // 408 Request Timeout
   if (status === 408) {
-    message = errorText ? `Portal request timed out (408): ${errorText}` : 'Portal request timed out (408)'
+    message = portalDetail ? `Portal request timed out (408): ${portalDetail}` : 'Portal request timed out (408)'
     metadata = {
       code: 'upstream_timeout',
       origin: 'upstream',
@@ -591,7 +690,7 @@ export function parsePortalError(
 
   // 429 Rate Limited
   if (status === 429) {
-    const retryAfterMatch = errorText.match(/Retry after (\d+(?:\.\d+)?)s/i)
+    const retryAfterMatch = portalDetail.match(/Retry after (\d+(?:\.\d+)?)s/i)
     const retryAfterMs =
       explicitRetryAfterMs ?? (retryAfterMatch ? Math.round(Number(retryAfterMatch[1]) * 1000) : undefined)
     metadata = {
@@ -624,37 +723,51 @@ export function parsePortalError(
     suggestions.push('Reduce request frequency if overloads continue')
   }
 
-  // 503 Worker unavailable
-  if (status === 503) {
-    message = `Portal worker temporarily unavailable (503): ${errorText}`
+  // 503 Worker unavailable / Portal availability_error
+  if ((status === 503 || portalType === 'availability_error') && !upstreamOverloaded) {
+    message = `Portal worker temporarily unavailable (${status}): ${portalDetail}`
     metadata = {
       code: 'upstream_unavailable',
       origin: 'upstream',
       retryable: true,
       ...(explicitRetryAfterMs !== undefined ? { retryAfterMs: explicitRetryAfterMs } : {}),
     }
-    suggestions.push('IMPORTANT: This is a transient error — retry the same request immediately')
+    if (explicitRetryAfterMs !== undefined && explicitRetryAfterMs > 0) {
+      suggestions.push(`Wait ${Math.ceil(explicitRetryAfterMs / 1000)} seconds before retrying the same request`)
+    } else {
+      suggestions.push('IMPORTANT: This is a transient error — retry the same request immediately')
+    }
     suggestions.push('Portal workers rotate frequently; the next attempt will likely hit a different worker')
     suggestions.push('If retries fail, try a slightly different block range (e.g., shift by 100 blocks)')
     suggestions.push('Check Portal status at https://status.sqd.dev')
   }
 
-  // Other 5xx Server Errors
-  if (status >= 500 && status !== 503 && !upstreamOverloaded) {
-    message = `Portal server error (${status}): ${errorText}`
+  // Other 5xx Server Errors (Portal api_error is deterministic and non-retryable per ADR-011)
+  if (status >= 500 && status !== 503 && portalType !== 'availability_error' && !upstreamOverloaded) {
+    const nonRetryableApiError = portalType === 'api_error' || status === 501 || status === 505
+    message = `Portal server error (${status}): ${portalDetail}`
     metadata = {
       code: 'upstream_error',
       origin: 'upstream',
-      retryable: status !== 501 && status !== 505,
+      retryable: !nonRetryableApiError,
       ...(explicitRetryAfterMs !== undefined ? { retryAfterMs: explicitRetryAfterMs } : {}),
     }
-    suggestions.push('This is a Portal API infrastructure issue')
-    suggestions.push('Wait a few minutes and retry')
-    suggestions.push('Try a different dataset or smaller block range')
+    if (nonRetryableApiError) {
+      suggestions.push(
+        requestId
+          ? `Portal reported a non-retryable server error (request_id: ${requestId})`
+          : 'Portal reported a non-retryable server error',
+      )
+      suggestions.push('Try a narrower block range or simpler filter, or report the request_id')
+    } else {
+      suggestions.push('This is a Portal API infrastructure issue')
+      suggestions.push('Wait a few minutes and retry')
+      suggestions.push('Try a different dataset or smaller block range')
+    }
     suggestions.push('Check Portal status at https://status.sqd.dev')
   }
 
-  return new ActionableError(message, suggestions, context, metadata)
+  return new ActionableError(message, suggestions, enrichedContext, metadata)
 }
 
 /**

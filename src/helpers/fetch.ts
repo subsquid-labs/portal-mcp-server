@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 
-import { DEFAULT_RETRIES, DEFAULT_TIMEOUT, STREAM_TIMEOUT } from '../constants/index.js'
+import { DEFAULT_RETRIES, DEFAULT_TIMEOUT, PORTAL_URL, STREAM_TIMEOUT } from '../constants/index.js'
 import { portalRequestsTotal, portalRetriesTotal } from '../metrics.js'
 import { type UpstreamSpan, startUpstreamSpan } from '../tracing.js'
 import { portalAdmission } from './admission.js'
@@ -303,6 +303,19 @@ type NonOkPortalOutcome = {
   reason: PortalRetryReason
 }
 
+function buildPortalAuthHeaders(url: string): Record<string, string> {
+  const apiKey = (process.env.PORTAL_API_KEY || process.env.SQD_PORTAL_API_KEY)?.trim()
+  if (!apiKey) return {}
+  try {
+    const requestOrigin = new URL(url).origin
+    const portalOrigin = new URL(process.env.PORTAL_URL || PORTAL_URL).origin
+    if (requestOrigin !== portalOrigin) return {}
+  } catch {
+    return {}
+  }
+  return { Authorization: `Bearer ${apiKey}` }
+}
+
 async function inspectNonOkPortalResponse(
   response: Response,
   url: string,
@@ -311,6 +324,7 @@ async function inspectNonOkPortalResponse(
   upstream?: UpstreamSpan,
 ): Promise<NonOkPortalOutcome> {
   const headerRetryAfterMs = parseRetryAfterMs(response.headers.get('Retry-After'))
+  const requestId = response.headers.get('x-request-id') ?? undefined
   const errorText = await readBoundedErrorText(response)
   const fallbackRetryDelayMs = computeRetryDelayMs(attempt, headerRetryAfterMs)
   const parsedError = parsePortalError(
@@ -322,6 +336,7 @@ async function inspectNonOkPortalResponse(
         response.status === 429
           ? (headerRetryAfterMs ?? Math.ceil(fallbackRetryDelayMs / 1_000) * 1_000)
           : headerRetryAfterMs,
+      ...(requestId ? { requestId } : {}),
     },
   )
   upstream?.fail(parsedError.code)
@@ -576,6 +591,7 @@ export async function portalFetch<T>(
             'Accept-Encoding': 'gzip',
             'Content-Type': 'application/json',
             Accept: 'application/json',
+            ...buildPortalAuthHeaders(url),
             /* Nothing when tracing is off, and a W3C traceparent when it is on,
                so a Portal-side trace can join this one. */
             ...upstream.headers(),
@@ -711,6 +727,7 @@ export async function portalFetchStream(
             'Accept-Encoding': 'gzip',
             'Content-Type': 'application/json',
             Accept: 'application/x-ndjson',
+            ...buildPortalAuthHeaders(url),
             /* Nothing when tracing is off, and a W3C traceparent when it is on,
                so a Portal-side trace can join this one. */
             ...upstream.headers(),
@@ -923,6 +940,7 @@ export async function portalFetchStreamVisit(
             'Accept-Encoding': 'gzip',
             'Content-Type': 'application/json',
             Accept: 'application/x-ndjson',
+            ...buildPortalAuthHeaders(url),
             /* Nothing when tracing is off, and a W3C traceparent when it is on,
                so a Portal-side trace can join this one. */
             ...upstream.headers(),

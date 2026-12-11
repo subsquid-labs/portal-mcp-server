@@ -300,11 +300,11 @@ export function registerGetTopContractsTool(server: McpServer) {
                   lastProcessedBlock = getRecordBlockNumber(record) ?? lastProcessedBlock
 
                   transactions.forEach((tx) => {
+                    chunkTotalTxs++
                     if (tx.status === 0) {
                       chunkFailedTxs++
                       return
                     }
-                    chunkTotalTxs++
                     if (!tx.to) {
                       return
                     }
@@ -362,12 +362,13 @@ export function registerGetTopContractsTool(server: McpServer) {
           }
         }
 
+        const successfulTxs = Math.max(0, totalTxs - failedTxs)
         const sortedContracts = Array.from(contractCounts.entries())
           .map(([address, data]) => {
             return {
               address,
               transaction_count: data.count,
-              percentage: totalTxs > 0 ? ((data.count / totalTxs) * 100).toFixed(2) : '0.00',
+              percentage: successfulTxs > 0 ? ((data.count / successfulTxs) * 100).toFixed(2) : '0.00',
               sample_transactions: effectiveIncludeDetails ? data.samples : undefined,
             }
           })
@@ -402,9 +403,12 @@ export function registerGetTopContractsTool(server: McpServer) {
           })
         : undefined
 
+      const successfulTxs = Math.max(0, cachedScan.totalTxs - cachedScan.failedTxs)
       const summary = {
         network: dataset,
         total_transactions: cachedScan.totalTxs,
+        successful_transactions: successfulTxs,
+        failed_transactions: cachedScan.failedTxs,
         unique_contracts: cachedScan.uniqueContracts,
         blocks_analyzed: cachedScan.analyzedToBlock - cachedScan.analyzedFromBlock + 1,
         from_block: cachedScan.analyzedFromBlock,
@@ -419,10 +423,12 @@ export function registerGetTopContractsTool(server: McpServer) {
 
       const notices = getTimestampWindowNotices(resolvedWindow)
       notices.push(
-        'Rankings count direct top-level transaction recipients (tx.to), which may include EOAs and exclude internal contract calls. Reverted transactions (status=0) are excluded.',
+        'Recipient rankings count direct top-level transactions (tx.to), which may include EOAs and exclude internal contract calls and reverted transactions (status=0).',
       )
       if (cachedScan.failedTxs > 0) {
-        notices.push(`Excluded ${cachedScan.failedTxs.toLocaleString()} reverted transactions (status=0).`)
+        notices.push(
+          `Excluded ${cachedScan.failedTxs.toLocaleString()} reverted transactions (status=0) from recipient rankings (counted in total_transactions and failed_transactions).`,
+        )
       }
       if (cachedScan.autoChunked) {
         notices.push(
@@ -445,6 +451,8 @@ export function registerGetTopContractsTool(server: McpServer) {
           overview: {
             network: dataset,
             total_transactions: cachedScan.totalTxs,
+            successful_transactions: successfulTxs,
+            failed_transactions: cachedScan.failedTxs,
             unique_contracts: cachedScan.uniqueContracts,
             blocks_analyzed: cachedScan.analyzedToBlock - cachedScan.analyzedFromBlock + 1,
             from_block: cachedScan.analyzedFromBlock,
