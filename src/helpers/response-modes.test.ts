@@ -115,7 +115,7 @@ describe('summarizeHyperliquidFills', () => {
     })
   }
 
-  it('reports taker_volume_usd separately when crossed flags are present', () => {
+  it('reports taker_volume_usd separately when crossed flags are present and keeps volume_usd consistent with fill notional', () => {
     const summary = summarizeHyperliquidFills([
       { ...NORMALIZED_FILLS[0], crossed: true },
       { ...NORMALIZED_FILLS[0], user: '0x2222222222222222222222222222222222222222', crossed: false },
@@ -124,6 +124,12 @@ describe('summarizeHyperliquidFills', () => {
     assert.equal(summary.total_volume_usd, 19000)
     assert.equal(summary.taker_volume_usd, 9500)
     assert.equal(summary.taker_fills, 1)
+    assert.deepEqual(summary.top_coins_by_volume, [{ coin: 'BTC', volume_usd: 19000, taker_volume_usd: 9500 }])
+
+    const makerOnly = summarizeHyperliquidFills([{ ...NORMALIZED_FILLS[0], crossed: false }])
+    assert.equal(makerOnly.total_volume_usd, 9500)
+    assert.equal(makerOnly.taker_volume_usd, 0)
+    assert.deepEqual(makerOnly.top_coins_by_volume, [{ coin: 'BTC', volume_usd: 9500, taker_volume_usd: 0 }])
   })
 
   it('reports an empty page instead of aggregates', () => {

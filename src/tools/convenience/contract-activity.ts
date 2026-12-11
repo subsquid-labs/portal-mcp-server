@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 
 import { getBlockHead, resolveDataset } from '../../cache/datasets.js'
-import { EVENT_NAMES, PORTAL_URL } from '../../constants/index.js'
+import { EVENT_NAMES, EVENT_SIGNATURES, PORTAL_URL } from '../../constants/index.js'
 import { detectChainType } from '../../helpers/chain.js'
 import { createUnsupportedChainError } from '../../helpers/errors.js'
 import { portalFetchStreamRangeVisit } from '../../helpers/fetch.js'
@@ -146,13 +146,15 @@ export function registerGetContractActivityTool(server: McpServer) {
       const windowComplete = analyzedFromBlock <= requestedFromBlock && analyzedToBlock >= requestedToBlock
 
       const NEUTRAL_EVENT_LABELS: Record<string, string> = {
-        '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822': 'Swap (v2-style)',
-        '0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67': 'Swap (v3-style)',
-        '0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f': 'Swap (v4-style)',
-        '0xdd466e674ea557f56295e2d0218a125ea4b4f0f6f3307b95f85e6110838d6438': 'Initialize (v4-style)',
-        '0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fbacc1': 'Sync',
-        '0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c': 'Deposit',
-        '0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65': 'Withdrawal',
+        [EVENT_SIGNATURES.UNISWAP_V2_SWAP]: 'Swap (v2-style)',
+        [EVENT_SIGNATURES.UNISWAP_V3_SWAP]: 'Swap (v3-style)',
+        [EVENT_SIGNATURES.UNISWAP_V4_SWAP]: 'Swap (v4-style)',
+        [EVENT_SIGNATURES.UNISWAP_V4_INITIALIZE]: 'Initialize (v4-style)',
+        [EVENT_SIGNATURES.SYNC]: 'Sync',
+        [EVENT_SIGNATURES.DEPOSIT]: 'Deposit',
+        [EVENT_SIGNATURES.WITHDRAWAL]: 'Withdrawal',
+        [EVENT_SIGNATURES.INCREASE_LIQUIDITY]: 'IncreaseLiquidity (v3-style)',
+        [EVENT_SIGNATURES.DECREASE_LIQUIDITY]: 'DecreaseLiquidity (v3-style)',
       }
 
       // Query 1: Transactions to contract (standard preset — no input hex bloat)

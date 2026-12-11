@@ -19,6 +19,7 @@ import {
   isTrc20TransferLog,
   parseNumericAmount,
   registerGetWalletSummaryTool,
+  resolveEvmNativeSymbol,
 } from './wallet-summary.js'
 
 const recorded = RECORDED_FIXTURES.wallet as Record<string, unknown>
@@ -391,5 +392,16 @@ describe('Tron wallet summary TRC-20 filtering and follow-up pivots', () => {
     assert.equal(payload.tron.trc20_transfers_count, 1)
     assert.equal(payload._pagination.sections.trc20_transfers.returned, 1)
     assert.equal(payload._pagination.sections.trc20_transfers.has_more, true)
+  })
+})
+
+describe('resolveEvmNativeSymbol', () => {
+  it('distinguishes polygon-zkevm ETH from polygon POL and falls back neutrally for unknown chains', () => {
+    assert.equal(resolveEvmNativeSymbol('polygon-zkevm-mainnet'), 'ETH')
+    assert.equal(resolveEvmNativeSymbol('polygon-mainnet'), 'POL')
+    assert.equal(resolveEvmNativeSymbol('binance-mainnet'), 'BNB')
+    assert.equal(resolveEvmNativeSymbol('base-mainnet'), 'ETH')
+    assert.equal(resolveEvmNativeSymbol('metis-mainnet'), 'METIS')
+    assert.equal(resolveEvmNativeSymbol('unknown-evm-chain-mainnet'), 'native')
   })
 })

@@ -32,9 +32,6 @@ export function accumulateHyperliquidFee(totals: HyperliquidFeeAccumulator, fill
     totals.unknownTokenFills += 1
     return
   }
-  if (amount && amount.coefficient === 0n && token !== 'USDC') {
-    return
-  }
 
   let tokenTotals = totals.byToken.get(token)
   if (!tokenTotals) {
@@ -53,12 +50,12 @@ export function summarizeHyperliquidFees(totals: HyperliquidFeeAccumulator) {
       total_fees: tokenTotals.invalidFees === 0 ? formatExactDecimal(tokenTotals.amount) : null,
     }))
   const usdc = totals.byToken.get('USDC')
-  const isEmptyClean = totals.byToken.size === 0 && totals.unknownTokenFills === 0 && totals.invalidFeeFills === 0
-  const usdcTotal = isEmptyClean
-    ? 0
-    : totals.unknownTokenFills === 0 && totals.invalidFeeFills === 0 && totals.byToken.size === 1 && usdc
-      ? Number(formatExactDecimal(usdc.amount))
-      : Number.NaN
+  const hasNonZeroNonUsdc = [...totals.byToken.entries()].some(
+    ([feeToken, tokenTotals]) =>
+      feeToken !== 'USDC' && (tokenTotals.invalidFees > 0 || tokenTotals.amount.coefficient !== 0n),
+  )
+  const canComputeUsd = totals.unknownTokenFills === 0 && totals.invalidFeeFills === 0 && !hasNonZeroNonUsdc
+  const usdcTotal = canComputeUsd ? (usdc ? Number(formatExactDecimal(usdc.amount)) : 0) : Number.NaN
   const usdTotal = Number.isFinite(usdcTotal) ? Number.parseFloat(usdcTotal.toFixed(2)) : null
 
   return {
@@ -100,9 +97,6 @@ export function accumulateHyperliquidBuilderFee(
   }
   if (token === undefined) {
     totals.unknownTokenFills += 1
-    return
-  }
-  if (amount && amount.coefficient === 0n && token !== 'USDC') {
     return
   }
 

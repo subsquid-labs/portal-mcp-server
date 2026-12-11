@@ -308,20 +308,14 @@ export function summarizeHyperliquidFills(fills: any[]): any {
   })
   const hasTakerBreakdown = unknownCrossedFills === 0
   const topCoins = Array.from(byCoin.entries())
-    .sort(
-      (a, b) =>
-        (hasTakerBreakdown ? b[1].takerNotional - a[1].takerNotional : b[1].notional - a[1].notional) ||
-        b[1].notional - a[1].notional ||
-        (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
-    )
+    .sort((a, b) => b[1].notional - a[1].notional || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .slice(0, 10)
     .map(([coin, volume]) => ({
       coin,
-      volume_usd: parseFloat((hasTakerBreakdown ? volume.takerNotional : volume.notional).toFixed(2)),
+      volume_usd: parseFloat(volume.notional.toFixed(2)),
       ...(hasTakerBreakdown
         ? {
             taker_volume_usd: parseFloat(volume.takerNotional.toFixed(2)),
-            fill_notional_usd: parseFloat(volume.notional.toFixed(2)),
           }
         : {}),
     }))

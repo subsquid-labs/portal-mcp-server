@@ -881,10 +881,12 @@ function buildFlowCounterpartyRows(
     .slice(0, limit)
 }
 
-function resolveEvmNativeSymbol(dataset?: string): string {
+export function resolveEvmNativeSymbol(dataset?: string): string {
   const lower = (dataset ?? '').toLowerCase()
+  if (!lower) return 'ETH'
+  if (lower.startsWith('polygon-zkevm')) return 'ETH'
   if (lower.startsWith('polygon-')) return 'POL'
-  if (lower.startsWith('binance-') || lower.startsWith('bsc-')) return 'BNB'
+  if (lower.startsWith('binance-') || lower.startsWith('bsc-') || lower.startsWith('opbnb-')) return 'BNB'
   if (lower.startsWith('avalanche-')) return 'AVAX'
   if (lower.startsWith('gnosis-')) return 'xDAI'
   if (lower.startsWith('mantle-')) return 'MNT'
@@ -896,7 +898,37 @@ function resolveEvmNativeSymbol(dataset?: string): string {
   if (lower.startsWith('moonriver-')) return 'MOVR'
   if (lower.startsWith('monad-')) return 'MON'
   if (lower.startsWith('cronos-')) return 'CRO'
-  return 'ETH'
+  if (lower.startsWith('metis-')) return 'METIS'
+  if (lower.startsWith('berachain-')) return 'BERA'
+  if (lower.startsWith('sei-')) return 'SEI'
+  if (lower.startsWith('flare-')) return 'FLR'
+  if (lower.startsWith('rootstock-')) return 'RBTC'
+  if (lower.startsWith('ronin-')) return 'RON'
+  if (lower.startsWith('kaia-') || lower.startsWith('klaytn-')) return 'KAIA'
+  if (lower.startsWith('plume-')) return 'PLUME'
+  if (
+    lower.startsWith('ethereum-') ||
+    lower.startsWith('base-') ||
+    lower.startsWith('arbitrum-') ||
+    lower.startsWith('optimism-') ||
+    lower.startsWith('zksync-') ||
+    lower.startsWith('linea-') ||
+    lower.startsWith('scroll-') ||
+    lower.startsWith('blast-') ||
+    lower.startsWith('mode-') ||
+    lower.startsWith('zora-') ||
+    lower.startsWith('unichain-') ||
+    lower.startsWith('ink-') ||
+    lower.startsWith('soneium-') ||
+    lower.startsWith('worldchain-') ||
+    lower.startsWith('taiko-') ||
+    lower.startsWith('abstract-') ||
+    lower.startsWith('megaeth-') ||
+    lower.startsWith('katana-')
+  ) {
+    return 'ETH'
+  }
+  return 'native'
 }
 
 function buildEvmFundFlow(params: {

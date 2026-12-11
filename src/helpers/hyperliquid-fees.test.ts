@@ -111,6 +111,10 @@ test('zero non-USDC fees and empty builderFee strings do not mark USD totals una
   ])
   assert.equal(fees.total_fees_usd, 0.5)
   assert.equal(fees.fees_status, 'available')
+  assert.deepEqual(fees.fees_by_token, [
+    { fee_token: 'HYPE', total_fees: '0' },
+    { fee_token: 'USDC', total_fees: '0.5' },
+  ])
 
   const empty = summarize([])
   assert.equal(empty.total_fees_usd, 0)

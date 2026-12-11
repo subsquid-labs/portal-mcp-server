@@ -51,8 +51,8 @@ const DATASET_BLOCK_TIMES: Record<string, number> = {
   'optimism-': 2,
   'arbitrum-': 0.25,
   'polygon-': 2,
-  'binance-': 3,
-  'bsc-': 3,
+  'binance-': 0.75,
+  'bsc-': 0.75,
   'avalanche-': 2,
   'fantom-': 1,
   'gnosis-': 5,
@@ -172,7 +172,6 @@ function estimateFromBlock(
   chainType: string,
   reason: EstimatedTimeframeResolution['reason'],
   headTimestamp?: number,
-  startBlock = 0,
 ) {
   assertBaseEstimateWithinCadence(
     dataset,
@@ -181,7 +180,7 @@ function estimateFromBlock(
   )
   const blockTime = estimateBlockTime(dataset, chainType)
   const blockCount = Math.max(1, Math.floor(seconds / blockTime))
-  const fromBlock = Math.max(startBlock, latestBlock - blockCount + 1)
+  const fromBlock = Math.max(0, latestBlock - blockCount + 1)
   return {
     from_block: fromBlock,
     to_block: latestBlock,
