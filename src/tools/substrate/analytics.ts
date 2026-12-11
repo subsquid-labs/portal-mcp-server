@@ -339,9 +339,11 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
 
       const eventCounts = new Map<string, number>()
       const callCounts = new Map<string, number>()
+      const observedBlocks = new Set<number>()
       let totalEvents = 0
       let totalCalls = 0
       let successfulCalls = 0
+      let failedCalls = 0
       const extrinsicKeys = new Set<string>()
       let successfulExtrinsics = 0
       let failedExtrinsics = 0
@@ -375,7 +377,8 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
         portalFetchStreamRangeVisit(`${PORTAL_URL}/datasets/${dataset}/stream`, eventQuery, {
           maxBytes: 150 * 1024 * 1024,
           onRecord: async (record) => {
-            const block = record as { events?: Array<{ name?: string }> }
+            const block = record as { header?: { number?: number }; events?: Array<{ name?: string }> }
+            if (typeof block.header?.number === 'number') observedBlocks.add(block.header.number)
             for (const event of block.events ?? []) {
               totalEvents++
               const name = String(event.name || 'unknown')
@@ -392,10 +395,12 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
               extrinsics?: Array<{ index?: number; success?: boolean; fee?: string | null }>
             }
             const blockNumber = block.header?.number
+            if (typeof blockNumber === 'number') observedBlocks.add(blockNumber)
 
             for (const call of block.calls ?? []) {
               totalCalls++
-              if (call.success !== false) successfulCalls++
+              if (call.success === true) successfulCalls++
+              else if (call.success === false) failedCalls++
               const name = String(call.name || 'unknown')
               callCounts.set(name, (callCounts.get(name) || 0) + 1)
             }
@@ -405,10 +410,10 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
               const key = `${blockNumber}:${extrinsic.index}`
               if (extrinsicKeys.has(key)) continue
               extrinsicKeys.add(key)
-              if (extrinsic.success === false) {
-                failedExtrinsics++
-              } else {
+              if (extrinsic.success === true) {
                 successfulExtrinsics++
+              } else if (extrinsic.success === false) {
+                failedExtrinsics++
               }
               totalFees += toBigInt(extrinsic.fee)
             }
@@ -419,19 +424,35 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
       const topEvents = rankCounts(eventCounts, totalEvents, section_limit)
       const topCalls = rankCounts(callCounts, totalCalls, section_limit)
       const totalExtrinsics = extrinsicKeys.size
-      const response = {
-        overview: {
-          network: dataset,
-          mode,
-          window: buildSubstrateWindowLabel({
+      const knownCalls = successfulCalls + failedCalls
+      const knownExtrinsics = successfulExtrinsics + failedExtrinsics
+      const lowerDataset = dataset.toLowerCase()
+      const isPlanckChain =
+        lowerDataset.includes('polkadot') ||
+        lowerDataset.includes('kusama') ||
+        lowerDataset.includes('westend') ||
+        lowerDataset.includes('rococo') ||
+        lowerDataset.includes('paseo')
+      const feeUnit = isPlanckChain ? 'planck' : 'raw_base_units'
+      const analyzedWindowLabel = sampled
+        ? `blocks ${effectiveFrom}-${endBlock}`
+        : buildSubstrateWindowLabel({
             timeframe,
             from_timestamp: from_timestamp as TimestampInput | undefined,
             to_timestamp: to_timestamp as TimestampInput | undefined,
             from_block: effectiveFrom,
             to_block: endBlock,
             resolvedWindow,
-          }),
-          blocks_analyzed: endBlock - effectiveFrom + 1,
+          })
+      const response = {
+        overview: {
+          network: dataset,
+          mode,
+          window: analyzedWindowLabel,
+          from_block: effectiveFrom,
+          to_block: endBlock,
+          blocks_analyzed: observedBlocks.size > 0 ? observedBlocks.size : endBlock - effectiveFrom + 1,
+          observed_blocks: observedBlocks.size,
           requested_blocks: requestedBlocks,
           sampled,
         },
@@ -439,8 +460,8 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
           total_events: totalEvents,
           total_calls: totalCalls,
           successful_calls: successfulCalls,
-          failed_calls: Math.max(0, totalCalls - successfulCalls),
-          call_success_rate: pct(successfulCalls, totalCalls),
+          failed_calls: failedCalls,
+          call_success_rate: pct(successfulCalls, knownCalls),
           unique_event_names: eventCounts.size,
           unique_call_names: callCounts.size,
         },
@@ -448,8 +469,10 @@ export function registerSubstrateAnalyticsTool(server: McpServer) {
           total_extrinsics: totalExtrinsics,
           successful_extrinsics: successfulExtrinsics,
           failed_extrinsics: failedExtrinsics,
-          extrinsic_success_rate: pct(successfulExtrinsics, totalExtrinsics),
-          total_fees_planck: totalFees.toString(),
+          extrinsic_success_rate: pct(successfulExtrinsics, knownExtrinsics),
+          fee_unit: feeUnit,
+          total_fees_raw: totalFees.toString(),
+          ...(isPlanckChain ? { total_fees_planck: totalFees.toString() } : {}),
         },
         top_events: topEvents,
         top_calls: topCalls,

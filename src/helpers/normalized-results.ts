@@ -473,12 +473,12 @@ export function normalizeHyperliquidFillResult(item: RecordLike): RecordLike {
   return withCommonAliases(
     {
       ...item,
-      ...(price ? { px: price, price_unit: 'USD per base asset' } : {}),
+      ...(price ? { px: price, price_unit: 'quote asset per base asset' } : {}),
       ...(size ? { sz: size, size_unit: coin ?? 'base asset' } : {}),
-      ...(fee ? { fee, fee_unit: feeToken ?? 'quote asset' } : {}),
+      ...(fee ? { fee, ...(feeToken ? { fee_unit: feeToken } : {}) } : {}),
       ...(closedPnl ? { closedPnl, closed_pnl_unit: 'quote asset' } : {}),
       ...(startPosition ? { startPosition, start_position_unit: coin ?? 'base asset' } : {}),
-      ...(builderFee ? { builderFee, builder_fee_unit: feeToken ?? 'quote asset' } : {}),
+      ...(builderFee ? { builderFee, ...(feeToken ? { builder_fee_unit: feeToken } : {}) } : {}),
     },
     {
       chain_kind: 'hyperliquid',
@@ -557,17 +557,22 @@ export function normalizeTronTransactionResult(item: RecordLike): RecordLike {
   const contract = tronRecordAddress(value.contract_address ?? item.contractAddress)
   const rawAmount =
     typeof value.amount === 'number' || typeof value.amount === 'string' ? String(value.amount) : undefined
-  // `parameter.value.amount` means SUN only on a native TRX transfer. On a
-  // TransferAssetContract it is a TRC-10 amount in that asset's own units, so
-  // labelling it amount_sun/amount_trx presented a token transfer as TRX.
+  const rawCallValue =
+    typeof value.call_value === 'number' || typeof value.call_value === 'string' ? String(value.call_value) : undefined
   const contractType = typeof item.type === 'string' ? item.type : undefined
-  const isAssetTransfer = contractType === 'TransferAssetContract' || value.asset_name !== undefined
-  const amountSun = isAssetTransfer ? undefined : rawAmount
+  const isAssetTransfer =
+    contractType === 'TransferAssetContract' ||
+    (value.asset_name !== undefined && contractType !== 'ParticipateAssetIssueContract')
+  const amountSun = isAssetTransfer
+    ? undefined
+    : (rawAmount ?? (contractType === 'TriggerSmartContract' ? rawCallValue : undefined))
   const assetAmount = isAssetTransfer ? rawAmount : undefined
   const callData = typeof value.data === 'string' ? value.data : undefined
   const assetName = decodeTronHexText(value.asset_name)
   const success = tronTransactionSuccess(item)
   const feeTrx = sunToTrx(item.fee)
+  const effectiveRecipient =
+    to ?? (contractType === 'TriggerSmartContract' || (contract && callData) ? contract : undefined)
 
   return withCommonAliases(
     {
@@ -575,7 +580,7 @@ export function normalizeTronTransactionResult(item: RecordLike): RecordLike {
       ...(timestampMs !== undefined ? { timestamp_ms: timestampMs } : {}),
       ...(transactionTimestampMs !== undefined ? { transaction_timestamp_ms: transactionTimestampMs } : {}),
       ...(owner ? { sender_base58: owner.base58 } : {}),
-      ...(to ? { recipient_base58: to.base58 } : {}),
+      ...(effectiveRecipient ? { recipient_base58: effectiveRecipient.base58 } : {}),
       ...(contract ? { contract_address: contract.hex, contract_base58: contract.base58 } : {}),
       ...(amountSun !== undefined
         ? { amount_sun: amountSun, amount_trx: sunToTrx(amountSun), amount_unit: 'TRX' }
@@ -599,7 +604,7 @@ export function normalizeTronTransactionResult(item: RecordLike): RecordLike {
       primary_id: txHash,
       tx_hash: txHash,
       sender: owner?.hex,
-      recipient: to?.hex ?? (contract && callData ? contract.hex : undefined),
+      recipient: effectiveRecipient?.hex,
       block_number: blockNumber,
       timestamp,
     },
@@ -646,7 +651,7 @@ export function normalizeTronInternalTransactionResult(item: RecordLike): Record
   const index = typeof item.internalTransactionIndex === 'number' ? item.internalTransactionIndex : undefined
   const callValues = Array.isArray(item.callValueInfo) ? (item.callValueInfo as RecordLike[]) : []
   const trxValue = callValues.find(
-    (entry) => entry && (entry.tokenId === null || entry.tokenId === undefined),
+    (entry) => entry && (entry.tokenId === null || entry.tokenId === undefined || entry.tokenId === ''),
   )?.callValue
   const amountTrx = sunToTrx(trxValue)
 

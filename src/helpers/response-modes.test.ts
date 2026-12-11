@@ -3,9 +3,12 @@ import { describe, it } from 'node:test'
 
 import {
   applyResponseFormat,
+  compactHyperliquidFills,
   summarizeBitcoinOutputs,
   summarizeHyperliquidFills,
   summarizeTraces,
+  summarizeTransactions,
+  summarizeTronTransactions,
 } from './response-modes.js'
 
 /**
@@ -173,5 +176,76 @@ describe('summarizeTraces', () => {
 
   it('reports an empty page instead of aggregates', () => {
     assert.deepEqual(summarizeTraces([]), { count: 0, summary: 'No traces found' })
+  })
+
+  it('excludes reverted traces from total_value_eth', () => {
+    const summary = summarizeTraces([
+      { type: 'call', call_value: '0xde0b6b3a7640000', success: true, tx_hash: '0xaa' },
+      { type: 'call', call_value: '0x1bc16d674ec80000', success: false, tx_hash: '0xbb' },
+    ])
+    assert.equal(summary.total_value_eth, '1')
+    assert.equal(summary.failed_traces, 1)
+    assert.equal(summary.value_scope, 'gross_successful_trace_frames')
+  })
+})
+
+describe('summarizeTransactions, compactHyperliquidFills, summarizeTronTransactions, and Bitcoin address ranking', () => {
+  it('reads value_wei and gasUsed in summarizeTransactions', () => {
+    const summary = summarizeTransactions([
+      { from: '0xa', to: '0xb', value_wei: '1000000000000000000', gas: '100000', gasUsed: '21000', block_number: 10 },
+      { from: '0xa', to: '0xc', value_wei: '500000000000000000', gas: '80000', gasUsed: '42000', block_number: 11 },
+    ])
+    assert.equal(summary.total_value_wei, '1500000000000000000')
+    assert.equal(summary.total_gas, '63000')
+    assert.equal(summary.gas_metric, 'gas_used')
+    assert.equal(summary.total_gas_limit, '180000')
+  })
+
+  it('preserves Unix-second timestamp, feeToken, and builder fields in compactHyperliquidFills', () => {
+    const rows = compactHyperliquidFills([
+      {
+        user: '0x1',
+        coin: 'HYPE',
+        px: '10',
+        sz: '2',
+        side: 'B',
+        dir: 'Buy',
+        fee: '0.01',
+        feeToken: 'HYPE',
+        fee_unit: 'HYPE',
+        builder: '0xbuilder',
+        builderFee: '0.002',
+        twapId: 7,
+        closedPnl: '0',
+        timestamp: 1700000000,
+        block_timestamp: 1700000000000,
+        time: 1700000000123,
+      },
+    ])
+    assert.equal(rows[0].timestamp, 1700000000)
+    assert.equal(rows[0].feeToken, 'HYPE')
+    assert.equal(rows[0].builder, '0xbuilder')
+    assert.equal(rows[0].builderFee, '0.002')
+    assert.equal(rows[0].twapId, 7)
+  })
+
+  it('sums numeric Tron fees and excludes failed Tron transactions from total_trx_transferred', () => {
+    const summary = summarizeTronTransactions([
+      { type: 'TransferContract', success: true, amount_sun: '2000000', fee: 100000, block_number: 1 },
+      { type: 'TransferContract', success: false, amount_sun: '5000000', fee: 200000, block_number: 2 },
+    ])
+    assert.equal(summary.total_trx_transferred, '2')
+    assert.equal(summary.total_fees_trx, '0.3')
+    assert.equal(summary.successful_transactions, 1)
+    assert.equal(summary.failed_transactions, 1)
+  })
+
+  it('ranks Bitcoin top_addresses by frequency instead of insertion order', () => {
+    const summary = summarizeBitcoinOutputs([
+      { scriptPubKeyAddress: 'bc1qfirst', scriptPubKeyType: 'v0_p2wpkh', value: '0.1' },
+      { scriptPubKeyAddress: 'bc1qfrequent', scriptPubKeyType: 'v0_p2wpkh', value: '0.2' },
+      { scriptPubKeyAddress: 'bc1qfrequent', scriptPubKeyType: 'v0_p2wpkh', value: '0.3' },
+    ])
+    assert.deepEqual(summary.top_addresses, ['bc1qfrequent', 'bc1qfirst'])
   })
 })

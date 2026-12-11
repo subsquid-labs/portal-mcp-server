@@ -138,19 +138,29 @@ export function summarizeTransactions(txs: any[]): any {
   const fromAddresses = new Set<string>()
   const toAddresses = new Set<string>()
   let totalValue = BigInt(0)
-  let totalGas = BigInt(0)
+  let totalGasUsed = BigInt(0)
+  let totalGasLimit = BigInt(0)
+  let gasUsedCount = 0
 
   txs.forEach((tx) => {
     if (tx.from) fromAddresses.add(tx.from)
     if (tx.to) toAddresses.add(tx.to)
-    if (tx.value) {
+    const rawValue = tx.value ?? tx.value_wei
+    if (rawValue !== undefined && rawValue !== null && rawValue !== '') {
       try {
-        totalValue += BigInt(tx.value)
+        totalValue += BigInt(rawValue)
       } catch {}
     }
-    if (tx.gas) {
+    const rawGasUsed = tx.gasUsed ?? tx.gas_used
+    if (rawGasUsed !== undefined && rawGasUsed !== null && rawGasUsed !== '') {
       try {
-        totalGas += BigInt(tx.gas)
+        totalGasUsed += BigInt(rawGasUsed)
+        gasUsedCount += 1
+      } catch {}
+    }
+    if (tx.gas !== undefined && tx.gas !== null && tx.gas !== '') {
+      try {
+        totalGasLimit += BigInt(tx.gas)
       } catch {}
     }
   })
@@ -175,21 +185,25 @@ export function summarizeTransactions(txs: any[]): any {
   })
 
   const topSenders = Array.from(fromCounts.entries())
-    .sort((a, b) => b[1] - a[1])
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .slice(0, 5)
     .map(([addr, count]) => ({ address: addr, transaction_count: count }))
 
   const topReceivers = Array.from(toCounts.entries())
-    .sort((a, b) => b[1] - a[1])
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .slice(0, 5)
     .map(([addr, count]) => ({ address: addr, transaction_count: count }))
 
+  const hasGasUsed = gasUsedCount > 0
   return {
     total_transactions: txs.length,
     unique_senders: fromAddresses.size,
     unique_receivers: toAddresses.size,
     total_value_wei: totalValue.toString(),
-    total_gas: totalGas.toString(),
+    total_gas: (hasGasUsed ? totalGasUsed : totalGasLimit).toString(),
+    gas_metric: hasGasUsed ? 'gas_used' : 'gas_limit',
+    ...(hasGasUsed ? { total_gas_used: totalGasUsed.toString() } : {}),
+    ...(totalGasLimit > 0n ? { total_gas_limit: totalGasLimit.toString() } : {}),
     top_senders: topSenders,
     top_receivers: topReceivers,
     block_range: blockRange,
@@ -269,13 +283,14 @@ export function summarizeHyperliquidFills(fills: any[]): any {
     totalPnl = 0
   const fees = createHyperliquidFeeAccumulator()
 
-  const byCoin = new Map<string, number>()
+  const byCoin = new Map<string, { notional: number; takerNotional: number }>()
   fills.forEach((fill) => {
     if (fill.user) traders.add(fill.user)
     if (fill.coin) coins.add(fill.coin)
     const notional = toFiniteNumber(fill.px) * toFiniteNumber(fill.sz)
     totalVolume += notional
-    if (fill.crossed === true) {
+    const isTaker = fill.crossed === true
+    if (isTaker) {
       takerVolume += notional
       takerFills += 1
     } else if (fill.crossed !== false) {
@@ -286,12 +301,30 @@ export function summarizeHyperliquidFills(fills: any[]): any {
     const dir = fill.dir || 'Unknown'
     dirCounts[dir] = (dirCounts[dir] || 0) + 1
     const coin = fill.coin || 'unknown'
-    byCoin.set(coin, (byCoin.get(coin) || 0) + notional)
+    const existing = byCoin.get(coin) ?? { notional: 0, takerNotional: 0 }
+    existing.notional += notional
+    if (isTaker) existing.takerNotional += notional
+    byCoin.set(coin, existing)
   })
+  const hasTakerBreakdown = unknownCrossedFills === 0
   const topCoins = Array.from(byCoin.entries())
-    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .sort(
+      (a, b) =>
+        (hasTakerBreakdown ? b[1].takerNotional - a[1].takerNotional : b[1].notional - a[1].notional) ||
+        b[1].notional - a[1].notional ||
+        (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+    )
     .slice(0, 10)
-    .map(([coin, volume]) => ({ coin, volume_usd: parseFloat(volume.toFixed(2)) }))
+    .map(([coin, volume]) => ({
+      coin,
+      volume_usd: parseFloat((hasTakerBreakdown ? volume.takerNotional : volume.notional).toFixed(2)),
+      ...(hasTakerBreakdown
+        ? {
+            taker_volume_usd: parseFloat(volume.takerNotional.toFixed(2)),
+            fill_notional_usd: parseFloat(volume.notional.toFixed(2)),
+          }
+        : {}),
+    }))
 
   return {
     total_fills: fills.length,
@@ -299,7 +332,7 @@ export function summarizeHyperliquidFills(fills: any[]): any {
     unique_coins: coins.size,
     total_volume_usd: parseFloat(totalVolume.toFixed(2)),
     volume_basis: 'page_fill_notional',
-    ...(unknownCrossedFills === 0
+    ...(hasTakerBreakdown
       ? {
           taker_fills: takerFills,
           taker_volume_usd: parseFloat(takerVolume.toFixed(2)),
@@ -325,8 +358,14 @@ export function compactHyperliquidFills(fills: any[]): any[] {
     side: fill.side,
     dir: fill.dir,
     fee: fill.fee,
+    ...(fill.feeToken !== undefined ? { feeToken: fill.feeToken } : {}),
+    ...(fill.fee_unit !== undefined ? { fee_unit: fill.fee_unit } : {}),
     closedPnl: fill.closedPnl,
-    timestamp: fill.block_timestamp || fill.time,
+    ...(fill.builder !== undefined ? { builder: fill.builder } : {}),
+    ...(fill.builderFee !== undefined ? { builderFee: fill.builderFee } : {}),
+    ...(fill.builder_fee_unit !== undefined ? { builder_fee_unit: fill.builder_fee_unit } : {}),
+    ...(fill.twapId !== undefined ? { twapId: fill.twapId } : {}),
+    timestamp: getTimestamp(fill),
   }))
 }
 
@@ -610,13 +649,18 @@ export function compactBitcoinTransactions(txs: any[]): any[] {
 export function summarizeBitcoinInputs(inputs: any[]): any {
   if (inputs.length === 0) return { count: 0, summary: 'No inputs found' }
 
-  const addresses = new Set<string>()
+  const addressCounts = new Map<string, number>()
   const scriptTypes = new Map<string, number>()
   const types = new Map<string, number>()
   let totalValue = 0
 
   inputs.forEach((input) => {
-    if (input.prevoutScriptPubKeyAddress) addresses.add(input.prevoutScriptPubKeyAddress)
+    if (typeof input.prevoutScriptPubKeyAddress === 'string' && input.prevoutScriptPubKeyAddress) {
+      addressCounts.set(
+        input.prevoutScriptPubKeyAddress,
+        (addressCounts.get(input.prevoutScriptPubKeyAddress) || 0) + 1,
+      )
+    }
     const sType = input.prevoutScriptPubKeyType || 'unknown'
     scriptTypes.set(sType, (scriptTypes.get(sType) || 0) + 1)
     const iType = input.type || 'tx'
@@ -624,13 +668,18 @@ export function summarizeBitcoinInputs(inputs: any[]): any {
     totalValue += toFiniteNumber(input.prevoutValue)
   })
 
+  const topAddresses = Array.from(addressCounts.entries())
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, 10)
+    .map(([address]) => address)
+
   return {
     total_inputs: inputs.length,
-    unique_addresses: addresses.size,
+    unique_addresses: addressCounts.size,
     total_value_btc: parseFloat(totalValue.toFixed(8)),
     script_type_breakdown: Object.fromEntries(scriptTypes),
     input_type_breakdown: Object.fromEntries(types),
-    top_addresses: Array.from(addresses).slice(0, 10),
+    top_addresses: topAddresses,
   }
 }
 
@@ -655,23 +704,30 @@ export function compactBitcoinInputs(inputs: any[]): any[] {
 export function summarizeBitcoinOutputs(outputs: any[]): any {
   if (outputs.length === 0) return { count: 0, summary: 'No outputs found' }
 
-  const addresses = new Set<string>()
+  const addressCounts = new Map<string, number>()
   const scriptTypes = new Map<string, number>()
   let totalValue = 0
 
   outputs.forEach((output) => {
-    if (output.scriptPubKeyAddress) addresses.add(output.scriptPubKeyAddress)
+    if (typeof output.scriptPubKeyAddress === 'string' && output.scriptPubKeyAddress) {
+      addressCounts.set(output.scriptPubKeyAddress, (addressCounts.get(output.scriptPubKeyAddress) || 0) + 1)
+    }
     const sType = output.scriptPubKeyType || 'unknown'
     scriptTypes.set(sType, (scriptTypes.get(sType) || 0) + 1)
     totalValue += toFiniteNumber(output.value)
   })
 
+  const topAddresses = Array.from(addressCounts.entries())
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, 10)
+    .map(([address]) => address)
+
   return {
     total_outputs: outputs.length,
-    unique_addresses: addresses.size,
+    unique_addresses: addressCounts.size,
     total_value_btc: parseFloat(totalValue.toFixed(8)),
     script_type_breakdown: Object.fromEntries(scriptTypes),
-    top_addresses: Array.from(addresses).slice(0, 10),
+    top_addresses: topAddresses,
   }
 }
 
@@ -709,8 +765,22 @@ export function summarizeTronTransactions(txs: any[]): any {
     if (typeof tx.sender === 'string') bySender.set(tx.sender, (bySender.get(tx.sender) || 0) + 1)
     if (typeof tx.contract_address === 'string')
       byContract.set(tx.contract_address, (byContract.get(tx.contract_address) || 0) + 1)
-    if (typeof tx.amount_sun === 'string' && /^\d+$/.test(tx.amount_sun)) amountSun += BigInt(tx.amount_sun)
-    if (typeof tx.fee === 'string' && /^\d+$/.test(tx.fee)) feeSun += BigInt(tx.fee)
+    const rawAmountSun =
+      typeof tx.amount_sun === 'number' && Number.isInteger(tx.amount_sun) && tx.amount_sun >= 0
+        ? String(tx.amount_sun)
+        : typeof tx.amount_sun === 'string'
+          ? tx.amount_sun
+          : undefined
+    if (tx.success !== false && rawAmountSun !== undefined && /^\d+$/.test(rawAmountSun)) {
+      amountSun += BigInt(rawAmountSun)
+    }
+    const rawFee =
+      typeof tx.fee === 'number' && Number.isInteger(tx.fee) && tx.fee >= 0
+        ? String(tx.fee)
+        : typeof tx.fee === 'string'
+          ? tx.fee
+          : undefined
+    if (rawFee !== undefined && /^\d+$/.test(rawFee)) feeSun += BigInt(rawFee)
   })
   const trx = (sun: bigint) => {
     const whole = sun / 1_000_000n
@@ -816,9 +886,12 @@ export function summarizeTraces(traces: any[]): any {
     if (typeof trace.call_sighash === 'string')
       bySighash.set(trace.call_sighash, (bySighash.get(trace.call_sighash) || 0) + 1)
     if (typeof trace.tx_hash === 'string') transactions.add(trace.tx_hash)
-    if (trace.success === false) failed += 1
-    const value = trace.call_value ?? trace.create_value ?? trace.reward_value ?? trace.suicide_balance
-    if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) wei += BigInt(value)
+    if (trace.success === false) {
+      failed += 1
+    } else {
+      const value = trace.call_value ?? trace.create_value ?? trace.reward_value ?? trace.suicide_balance
+      if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) wei += BigInt(value)
+    }
   }
   const eth = (value: bigint) => {
     const whole = value / 1_000_000_000_000_000_000n
@@ -838,6 +911,7 @@ export function summarizeTraces(traces: any[]): any {
     call_type_breakdown: Object.fromEntries(byCallType),
     failed_traces: failed,
     total_value_eth: eth(wei),
+    value_scope: 'gross_successful_trace_frames',
     top_callers: rank(byCaller, 'address'),
     top_callees: rank(byCallee, 'address'),
     top_sighashes: rank(bySighash, 'sighash'),

@@ -103,3 +103,24 @@ test('absent builder fees across all fills report zero with empty token breakdow
   assert.equal(result.builder_fee_fills, 0)
   assert.deepEqual(result.builder_fees_by_token, [])
 })
+
+test('zero non-USDC fees and empty builderFee strings do not mark USD totals unavailable', () => {
+  const fees = summarize([
+    { fee: '0.5', feeToken: 'USDC' },
+    { fee: '0', feeToken: 'HYPE' },
+  ])
+  assert.equal(fees.total_fees_usd, 0.5)
+  assert.equal(fees.fees_status, 'available')
+
+  const empty = summarize([])
+  assert.equal(empty.total_fees_usd, 0)
+  assert.equal(empty.fees_status, 'available')
+
+  const builderTotals = createHyperliquidBuilderFeeAccumulator()
+  accumulateHyperliquidBuilderFee(builderTotals, { feeToken: 'USDC', builderFee: '' })
+  accumulateHyperliquidBuilderFee(builderTotals, { feeToken: 'HYPE', builderFee: '0' })
+  accumulateHyperliquidBuilderFee(builderTotals, { feeToken: 'USDC', builderFee: '0.25' })
+  const builderResult = summarizeHyperliquidBuilderFees(builderTotals)
+  assert.equal(builderResult.builder_fees_usd, 0.25)
+  assert.equal(builderResult.builder_fees_status, 'available')
+})

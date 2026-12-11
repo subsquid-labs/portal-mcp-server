@@ -24,7 +24,12 @@ import {
   waitForSharedPortalWork,
 } from '../../helpers/request-context.js'
 import type { ResponseFormat } from '../../helpers/response-modes.js'
-import { buildAnalysisCoverage, buildQueryFreshness } from '../../helpers/result-metadata.js'
+import {
+  type AnalysisSectionCoverage,
+  buildAnalysisCoverage,
+  buildAnalysisSectionCoverage,
+  buildQueryFreshness,
+} from '../../helpers/result-metadata.js'
 import { buildPercentileSummary } from '../../helpers/statistics.js'
 import { StreamRecoveryBudget, getStreamRangeRecovery } from '../../helpers/stream-progress.js'
 import { type TimestampInput, parseTimeframeToSeconds, resolveTimeframeOrBlocks } from '../../helpers/timeframe.js'
@@ -92,7 +97,7 @@ const SOLANA_ANALYTICS_FAST_CHUNK_SIZE: Record<SolanaAnalyticsBudgetKey, number>
 type SolanaAnalyticsBudgetKey = '5m' | '15m' | '1h' | '6h'
 
 type SolanaAnalyticsCursorRequest = {
-  timeframe: string
+  timeframe?: string
   mode: 'fast' | 'deep'
   include_compute_units: boolean
   include_programs: boolean
@@ -131,6 +136,7 @@ type FreshAnalyticsResult = {
   notices?: string[]
   hasMorePrograms: boolean
   effectiveFrom: number
+  sections: Record<string, AnalysisSectionCoverage>
 }
 
 type PendingAnalyticsResult = {
@@ -259,9 +265,6 @@ function decorateSolanaAnalyticsPresentation(response: Record<string, any>) {
   const normalizedResponse = {
     ...response,
     presentation_summary: summary,
-    ...(response.top_program && !response.top_programs
-      ? { top_programs: { programs: programRows, total_programs: programRows.length, has_more: false } }
-      : {}),
     ...(tables.length > 0 ? { tables } : {}),
   }
 
@@ -512,8 +515,9 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
         from_timestamp = paginationCursor.request.from_timestamp
         to_timestamp = paginationCursor.request.to_timestamp
       }
-      const requestedTimeframe = timeframe ?? (mode === 'deep' ? '1h' : '5m')
-      const analyticsBudgetKey = selectSolanaAnalyticsBudgetKey(requestedTimeframe)
+      const explicitTimestampWindow = from_timestamp !== undefined || to_timestamp !== undefined
+      const requestedTimeframe = timeframe ?? (explicitTimestampWindow ? undefined : mode === 'deep' ? '1h' : '5m')
+      const analyticsBudgetKey = selectSolanaAnalyticsBudgetKey(requestedTimeframe ?? (mode === 'deep' ? '1h' : '5m'))
       const chainType = detectChainType(dataset)
 
       if (chainType !== 'solana') {
@@ -626,7 +630,7 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
       }
 
       const loadFreshAnalytics = async () => {
-        const [firstTimestamp, lastTimestamp] = await Promise.all([
+        const [boundaryFirstTimestamp, boundaryLastTimestamp] = await Promise.all([
           fetchSolanaBlockTimestamp(dataset, effectiveFrom),
           fetchSolanaBlockTimestamp(dataset, endBlock),
         ])
@@ -638,8 +642,12 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
         let totalComputeUnits = 0
         let computeUnitsSampleTxs = 0
         let chunksFetched = 0
+        let observedBlocks = 0
+        let firstStreamTimestamp: number | undefined
+        let lastStreamTimestamp: number | undefined
         const feeSamples: number[] = []
         const computeUnitSamples: number[] = []
+        const sections: Record<string, AnalysisSectionCoverage> = {}
 
         const recoveryBudget = new StreamRecoveryBudget()
         const txUrl = `${PORTAL_URL}/datasets/${dataset}/stream`
@@ -648,6 +656,9 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
           fromBlock: chunkFrom,
           toBlock: chunkTo,
           fields: {
+            block: {
+              timestamp: true,
+            },
             transaction: {
               fee: true,
               feePayer: true,
@@ -675,7 +686,21 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                 MIN_SOLANA_ANALYTICS_CHUNK_SIZE,
                 recoveryBudget,
                 (record) => {
-                  const typedBlock = record as { transactions?: Record<string, unknown>[] }
+                  const typedBlock = record as {
+                    header?: { timestamp?: number }
+                    timestamp?: number
+                    transactions?: Record<string, unknown>[]
+                  }
+                  observedBlocks++
+                  const blockTs = typedBlock.header?.timestamp ?? typedBlock.timestamp
+                  if (typeof blockTs === 'number' && Number.isFinite(blockTs)) {
+                    if (firstStreamTimestamp === undefined || blockTs < firstStreamTimestamp) {
+                      firstStreamTimestamp = blockTs
+                    }
+                    if (lastStreamTimestamp === undefined || blockTs > lastStreamTimestamp) {
+                      lastStreamTimestamp = blockTs
+                    }
+                  }
                   const txs = typedBlock.transactions || []
                   totalTxs += txs.length
 
@@ -688,11 +713,17 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                     const feeNumber = Number(fee)
                     if (Number.isSafeInteger(feeNumber)) feeSamples.push(feeNumber)
                     if (tx.err) errorCount++
-                    if (include_compute_units && tx.computeUnitsConsumed !== undefined) {
-                      const computeUnits = Number(tx.computeUnitsConsumed) || 0
-                      totalComputeUnits += computeUnits
-                      computeUnitsSampleTxs++
-                      computeUnitSamples.push(computeUnits)
+                    if (
+                      include_compute_units &&
+                      tx.computeUnitsConsumed !== undefined &&
+                      tx.computeUnitsConsumed !== null
+                    ) {
+                      const computeUnits = Number(tx.computeUnitsConsumed)
+                      if (Number.isFinite(computeUnits)) {
+                        totalComputeUnits += computeUnits
+                        computeUnitsSampleTxs++
+                        computeUnitSamples.push(computeUnits)
+                      }
                     }
                   }
                 },
@@ -707,13 +738,14 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
           }
         }
 
-        const timeSpanSeconds =
-          firstTimestamp !== undefined && lastTimestamp !== undefined
-            ? Math.max(0, lastTimestamp - firstTimestamp)
-            : slotsAnalyzed * 0.4
-        const avgSlotTime = slotsAnalyzed > 1 && timeSpanSeconds > 0 ? timeSpanSeconds / (slotsAnalyzed - 1) : 0.4
+        const firstTimestamp = boundaryFirstTimestamp ?? firstStreamTimestamp
+        const lastTimestamp = boundaryLastTimestamp ?? lastStreamTimestamp
+        const hasObservedTimestamps =
+          firstTimestamp !== undefined && lastTimestamp !== undefined && lastTimestamp > firstTimestamp
+        const timeSpanSeconds = hasObservedTimestamps ? lastTimestamp - firstTimestamp : 0
+        const avgSlotTime = hasObservedTimestamps && slotsAnalyzed > 1 ? timeSpanSeconds / (slotsAnalyzed - 1) : 0
         const avgTxsPerSlot = slotsAnalyzed > 0 ? totalTxs / slotsAnalyzed : 0
-        const tps = avgSlotTime > 0 ? avgTxsPerSlot / avgSlotTime : 0
+        const tps = timeSpanSeconds > 0 ? totalTxs / timeSpanSeconds : 0
         const avgFee = totalTxs > 0 ? Number(totalFees) / totalTxs : 0
         const avgFeeExact =
           totalTxs > 0
@@ -722,24 +754,25 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
             : '0'
         const successRate = totalTxs > 0 ? ((totalTxs - errorCount) / totalTxs) * 100 : 0
         const avgComputeUnits = computeUnitsSampleTxs > 0 ? totalComputeUnits / computeUnitsSampleTxs : 0
-        const slotsPerHour = timeSpanSeconds > 0 ? (slotsAnalyzed / timeSpanSeconds) * 3600 : 0
+        const slotsPerHour = avgSlotTime > 0 ? 3600 / avgSlotTime : 0
 
         const response: any = {
           network: {
             mode,
-            timeframe_requested: requestedTimeframe,
+            ...(requestedTimeframe ? { timeframe_requested: requestedTimeframe } : {}),
             slots_analyzed: slotsAnalyzed,
+            observed_blocks: observedBlocks,
             slot_range: `${effectiveFrom}-${endBlock}`,
-            time_span_formatted: formatDuration(timeSpanSeconds),
-            avg_slot_time_ms: Math.round(avgSlotTime * 1000),
-            slots_per_hour: Math.round(slotsPerHour),
-            slots_per_hour_formatted: formatNumber(slotsPerHour),
+            time_span_formatted: hasObservedTimestamps ? formatDuration(timeSpanSeconds) : 'unavailable',
+            avg_slot_time_ms: hasObservedTimestamps ? Math.round(avgSlotTime * 1000) : null,
+            slots_per_hour: hasObservedTimestamps ? Math.round(slotsPerHour) : null,
+            slots_per_hour_formatted: hasObservedTimestamps ? formatNumber(slotsPerHour) : 'unavailable',
           },
           throughput: {
             total_transactions: totalTxs,
             total_transactions_formatted: formatNumber(totalTxs),
-            tps: parseFloat(tps.toFixed(1)),
-            tps_formatted: formatNumber(tps) + ' tx/s',
+            tps: hasObservedTimestamps ? parseFloat(tps.toFixed(1)) : null,
+            tps_formatted: hasObservedTimestamps ? formatNumber(tps) + ' tx/s' : 'unavailable',
             avg_txs_per_slot: parseFloat(avgTxsPerSlot.toFixed(1)),
           },
           fees: {
@@ -753,6 +786,8 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
           activity: {
             unique_wallets: feePayers.size,
             unique_wallets_formatted: formatNumber(feePayers.size),
+            unique_wallets_scope: 'transaction_fee_payers',
+            includes_vote_transactions: true,
             success_rate: parseFloat(successRate.toFixed(1)),
             success_rate_formatted: formatPct(successRate),
             error_count: errorCount,
@@ -767,12 +802,19 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
         }
 
         // Query 2: Top programs by instruction count (optional)
+        let programSampleNotice: string | undefined
         if (include_programs) {
           const programSlots = Math.min(slotsAnalyzed, analyticsBudgetKey === '5m' ? 150 : 250)
           const programFrom = Math.max(effectiveFrom, endBlock - programSlots + 1)
+          sections.top_programs = buildAnalysisSectionCoverage({
+            windowFromBlock: effectiveFrom,
+            windowToBlock: endBlock,
+            analyzedFromBlock: programFrom,
+            analyzedToBlock: endBlock,
+          })
 
           try {
-            const programCounts = new Map<string, { calls: number; computeUnits: number }>()
+            const programCounts = new Map<string, { calls: number; computeUnits: number; computeUnitCalls: number }>()
             let totalInstructions = 0
             let programSlotsAnalyzed = 0
             const instructionQueryForRange = (programChunkFrom: number, pTo: number) => ({
@@ -795,7 +837,7 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
               const rangeBatch = programRanges.slice(index, index + SOLANA_PROGRAM_CONCURRENCY)
               const samples = await Promise.all(
                 rangeBatch.map(async (range) => {
-                  const counts = new Map<string, { calls: number; computeUnits: number }>()
+                  const counts = new Map<string, { calls: number; computeUnits: number; computeUnitCalls: number }>()
                   let instructions = 0
                   let slots = 0
                   await visitAdaptiveSolanaRange(
@@ -807,15 +849,21 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                     recoveryBudget,
                     (record) => {
                       const block = record as {
-                        instructions?: Array<{ programId?: string; computeUnitsConsumed?: number | string }>
+                        instructions?: Array<{ programId?: string; computeUnitsConsumed?: number | string | null }>
                       }
                       slots++
                       for (const instr of block.instructions || []) {
                         instructions++
                         const pid = instr.programId || 'unknown'
-                        const existing = counts.get(pid) || { calls: 0, computeUnits: 0 }
+                        const existing = counts.get(pid) || { calls: 0, computeUnits: 0, computeUnitCalls: 0 }
                         existing.calls++
-                        existing.computeUnits += Number(instr.computeUnitsConsumed) || 0
+                        if (instr.computeUnitsConsumed !== undefined && instr.computeUnitsConsumed !== null) {
+                          const cu = Number(instr.computeUnitsConsumed)
+                          if (Number.isFinite(cu)) {
+                            existing.computeUnits += cu
+                            existing.computeUnitCalls++
+                          }
+                        }
                         counts.set(pid, existing)
                       }
                     },
@@ -827,9 +875,10 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                 totalInstructions += sample.instructions
                 programSlotsAnalyzed += sample.slots
                 for (const [pid, count] of sample.counts) {
-                  const existing = programCounts.get(pid) || { calls: 0, computeUnits: 0 }
+                  const existing = programCounts.get(pid) || { calls: 0, computeUnits: 0, computeUnitCalls: 0 }
                   existing.calls += count.calls
                   existing.computeUnits += count.computeUnits
+                  existing.computeUnitCalls += count.computeUnitCalls
                   programCounts.set(pid, existing)
                 }
               }
@@ -841,8 +890,9 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                 program_name: getProgramName(programId),
                 instruction_count: data.calls,
                 instruction_count_formatted: formatNumber(data.calls),
-                share: formatPct((data.calls / totalInstructions) * 100),
-                avg_compute_units: Math.round(data.computeUnits / data.calls),
+                share: formatPct(totalInstructions > 0 ? (data.calls / totalInstructions) * 100 : 0),
+                avg_compute_units:
+                  data.computeUnitCalls > 0 ? Math.round(data.computeUnits / data.computeUnitCalls) : null,
               }))
               .sort(
                 (a, b) =>
@@ -861,7 +911,7 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
                   tool: 'portal_solana_get_analytics',
                   dataset,
                   request: {
-                    timeframe: requestedTimeframe,
+                    ...(requestedTimeframe ? { timeframe: requestedTimeframe } : {}),
                     mode,
                     include_compute_units,
                     include_programs,
@@ -879,6 +929,8 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
 
             response.top_programs = {
               slots_sampled: programSlotsAnalyzed,
+              slot_range: `${programFrom}-${endBlock}`,
+              sampled: sections.top_programs.sampled,
               total_instructions: totalInstructions,
               total_instructions_formatted: formatNumber(totalInstructions),
               total_programs: topPrograms.length,
@@ -887,20 +939,32 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
               has_more: hasMore,
               ...(nextCursor ? { next_cursor: nextCursor } : {}),
             }
+            if (sections.top_programs.sampled) {
+              programSampleNotice = `Top programs cover the latest ${programSlots} of ${slotsAnalyzed} analyzed slots (${programFrom}-${endBlock}), including outer and inner instructions.`
+            }
           } catch (error) {
             if (error instanceof RequestCancelledError) throw error
+            sections.top_programs = buildAnalysisSectionCoverage({
+              windowFromBlock: effectiveFrom,
+              windowToBlock: endBlock,
+              analyzedFromBlock: endBlock + 1,
+              analyzedToBlock: endBlock,
+            })
             response.top_programs = { status: 'unavailable', error: 'Failed to fetch instruction data' }
           }
         }
 
-        const notices =
-          requestedSlots > slotsAnalyzed
+        const notices = [
+          ...(requestedSlots > slotsAnalyzed
             ? [
                 `Analyzed ${slotsAnalyzed} of ${requestedSlots} requested slots because the requested window exceeds the current Solana analytics scan budget.`,
               ]
-            : mode === 'fast' && !timeframe
+            : mode === 'fast' && !timeframe && !explicitTimestampWindow
               ? ['Bounded preview requests default to a 5-minute Solana window.']
-              : []
+              : []),
+          'Transaction counts, TPS, fees, and success rates include validator vote transactions; unique_wallets counts distinct transaction fee payers.',
+          ...(programSampleNotice ? [programSampleNotice] : []),
+        ]
         if (response.top_programs?.status === 'unavailable') {
           notices.push(
             'Top-program results are unavailable because the instruction sample could not be completed. Partial instruction counts were discarded.',
@@ -913,7 +977,7 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
         const formattedResponse = formatSolanaAnalyticsResponse(response, response_format as ResponseFormat)
 
         const summary =
-          `Solana analytics: ${formatNumber(tps)} TPS, ${formatNumber(totalTxs)} txs, ` +
+          `Solana analytics: ${hasObservedTimestamps ? `${formatNumber(tps)} TPS, ` : ''}${formatNumber(totalTxs)} txs, ` +
           `${formatNumber(feePayers.size)} wallets, ${formatPct(successRate)} success, ` +
           `avg fee ${formatNumber(avgFee)} lamports`
 
@@ -930,11 +994,12 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
         return {
           formattedResponse,
           summary,
-          shortSummary: `Solana summary: ${formatNumber(tps)} TPS, ${formatNumber(totalTxs)} txs, ${formatNumber(feePayers.size)} wallets`,
+          shortSummary: `Solana summary: ${hasObservedTimestamps ? `${formatNumber(tps)} TPS, ` : ''}${formatNumber(totalTxs)} txs, ${formatNumber(feePayers.size)} wallets`,
           notices,
           hasMorePrograms,
           effectiveFrom,
           response,
+          sections,
         }
       }
 
@@ -998,6 +1063,7 @@ export function registerSolanaAnalyticsTool(server: McpServer) {
             analyzedFromBlock: freshAnalytics.effectiveFrom,
             analyzedToBlock: endBlock,
             hasMore: freshAnalytics.hasMorePrograms,
+            ...(Object.keys(freshAnalytics.sections).length > 0 ? { sections: freshAnalytics.sections } : {}),
           }),
           execution: buildExecutionMetadata({
             mode,

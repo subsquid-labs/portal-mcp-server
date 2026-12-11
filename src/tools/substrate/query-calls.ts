@@ -275,6 +275,7 @@ export function registerSubstrateQueryCallsTool(server: McpServer) {
           include_extrinsic,
           include_stack,
           include_events,
+          ...(call_names?.length ? { call_names } : {}),
         }).map((item) => normalizeSubstrateCallResult(item) as SubstrateCallItem),
       )
 

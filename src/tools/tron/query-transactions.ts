@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { validateBlockRange } from '../../cache/datasets.js'
 import { PORTAL_URL } from '../../constants/index.js'
 import { resolveMethodSighashes } from '../../helpers/evm-aliases.js'
-import { portalFetchRecentRecords } from '../../helpers/fetch.js'
+import { portalFetchRecentRecordsWithScan } from '../../helpers/fetch.js'
 import {
   buildTronBlockFields,
   buildTronInternalTransactionFields,
@@ -363,13 +363,18 @@ export function registerTronQueryTransactionsTool(server: McpServer) {
       const maxScanBlocks = Math.min(windowBlocks, request.max_scan_blocks ?? TRON_DEFAULT_MAX_SCAN_BLOCKS)
       const maxChunks = Math.max(1, Math.ceil(maxScanBlocks / chunkSize))
       const cursorSkip = paginationCursor?.skip_inclusive_block ?? 0
-      const results = await portalFetchRecentRecords(`${PORTAL_URL}/datasets/${dataset}/stream`, query, {
-        itemKeys: ['transactions'],
-        limit: request.limit + cursorSkip + 1,
-        chunkSize,
-        maxChunks,
-      })
-      const scannedFromBlock = Math.max(resolvedFromBlock, pageToBlock - maxChunks * chunkSize + 1)
+      const { records: results, scan: recentScan } = await portalFetchRecentRecordsWithScan(
+        `${PORTAL_URL}/datasets/${dataset}/stream`,
+        query,
+        {
+          itemKeys: ['transactions'],
+          limit: request.limit + cursorSkip + 1,
+          chunkSize,
+          maxChunks,
+        },
+      )
+      const scannedFromBlock =
+        recentScan?.scannedFromBlock ?? Math.max(resolvedFromBlock, pageToBlock - maxChunks * chunkSize + 1)
 
       const allTransactions = sortTronTransactions(
         flattenTronTransactions(results, {
@@ -388,7 +393,10 @@ export function registerTronQueryTransactionsTool(server: McpServer) {
             }
           : undefined,
       )
-      const scanBounded = scannedFromBlock > resolvedFromBlock && !page.hasMore
+      const scanBounded =
+        recentScan !== undefined
+          ? !recentScan.exhausted && !page.hasMore
+          : scannedFromBlock > resolvedFromBlock && !page.hasMore
       const nextBoundary = page.hasMore
         ? page.nextBoundary
         : scanBounded
@@ -429,10 +437,7 @@ export function registerTronQueryTransactionsTool(server: McpServer) {
         items: page.pageItems,
         getBlockNumber: getTronBlockNumber,
         hasMore,
-        // A bounded scan only reads back to scannedFromBlock, so the requested
-        // window was not fully analyzed. buildQueryCoverage defaults this to
-        // true, which claimed complete coverage of a window it never read.
-        windowComplete: scannedFromBlock <= resolvedFromBlock,
+        windowComplete: recentScan ? recentScan.exhausted : scannedFromBlock <= resolvedFromBlock,
       })
       const label = KIND_LABELS[request.kind]
       const message =

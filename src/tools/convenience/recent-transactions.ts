@@ -111,11 +111,12 @@ function getBlockNumber(tx: RecentTransactionItem): number | undefined {
 }
 
 function getTransactionIndex(tx: RecentTransactionItem): number {
-  if (typeof tx.transactionIndex === 'number') {
-    return tx.transactionIndex
+  const raw = tx.transactionIndex ?? tx['fillIndex']
+  if (typeof raw === 'number') {
+    return raw
   }
-  if (typeof tx.transactionIndex === 'string') {
-    const parsed = Number(tx.transactionIndex)
+  if (typeof raw === 'string') {
+    const parsed = Number(raw)
     if (Number.isFinite(parsed)) {
       return parsed
     }
@@ -371,7 +372,20 @@ export function registerGetRecentTransactionsTool(server: McpServer) {
       const cursorSkip = paginationCursor?.skip_inclusive_block ?? 0
       const fetchLimit = limit + cursorSkip + 1
 
-      if (chainType === 'hyperliquidFills' || chainType === 'hyperliquidReplicaCmds') {
+      if (chainType === 'hyperliquidReplicaCmds') {
+        throw createUnsupportedChainError({
+          toolName: 'portal_get_recent_activity',
+          dataset,
+          actualChainType: chainType,
+          supportedChains: ['evm', 'solana', 'bitcoin', 'hyperliquidFills', 'tron'],
+          suggestions: [
+            'Use dataset "hyperliquid-fills" for recent Hyperliquid fills.',
+            'Use portal_debug_hyperliquid_query_replica_commands to inspect hyperliquid-replica-cmds actions.',
+          ],
+        })
+      }
+
+      if (chainType === 'hyperliquidFills') {
         return await queryHyperliquidRecent({
           dataset,
           fromBlock,
@@ -478,13 +492,12 @@ export function registerGetRecentTransactionsTool(server: McpServer) {
       const normalizedTo = normalizeAddresses(to_addresses, chainType)
 
       const txFilters: Record<string, unknown>[] = []
-      if (normalizedFrom || normalizedTo) {
-        if (normalizedFrom) {
-          txFilters.push({ from: normalizedFrom })
-        }
-        if (normalizedTo) {
-          txFilters.push({ to: normalizedTo })
-        }
+      if (normalizedFrom && normalizedTo) {
+        txFilters.push({ from: normalizedFrom, to: normalizedTo })
+      } else if (normalizedFrom) {
+        txFilters.push({ from: normalizedFrom })
+      } else if (normalizedTo) {
+        txFilters.push({ to: normalizedTo })
       }
 
       // Validate query size to prevent memory crashes
@@ -663,6 +676,7 @@ async function queryBitcoinRecent(params: {
       block: { number: true, timestamp: true },
       transaction: {
         transactionIndex: true,
+        txid: true,
         hash: true,
         size: true,
         vsize: true,
@@ -824,22 +838,21 @@ async function queryTronRecent(params: {
     },
   }
   if (hasAddressFilter) {
-    const transferFilters: Record<string, unknown>[] = []
-    const assetFilters: Record<string, unknown>[] = []
-    const contractCallFilters: Record<string, unknown>[] = []
-    if (from_addresses?.length) {
-      transferFilters.push({ owner: from_addresses })
-      assetFilters.push({ owner: from_addresses })
-      contractCallFilters.push({ owner: from_addresses })
+    const hasFrom = Boolean(from_addresses?.length)
+    const hasTo = Boolean(to_addresses?.length)
+    if (hasFrom && hasTo) {
+      query.transferTransactions = [{ owner: from_addresses, to: to_addresses }]
+      query.transferAssetTransactions = [{ owner: from_addresses, to: to_addresses }]
+      query.triggerSmartContractTransactions = [{ owner: from_addresses, contract: to_addresses }]
+    } else if (hasFrom) {
+      query.transferTransactions = [{ owner: from_addresses }]
+      query.transferAssetTransactions = [{ owner: from_addresses }]
+      query.triggerSmartContractTransactions = [{ owner: from_addresses }]
+    } else if (hasTo) {
+      query.transferTransactions = [{ to: to_addresses }]
+      query.transferAssetTransactions = [{ to: to_addresses }]
+      query.triggerSmartContractTransactions = [{ contract: to_addresses }]
     }
-    if (to_addresses?.length) {
-      transferFilters.push({ to: to_addresses })
-      assetFilters.push({ to: to_addresses })
-      contractCallFilters.push({ contract: to_addresses })
-    }
-    query.transferTransactions = transferFilters
-    query.transferAssetTransactions = assetFilters
-    query.triggerSmartContractTransactions = contractCallFilters
   } else {
     query.transactions = [{}]
   }
@@ -1034,7 +1047,11 @@ async function querySolanaRecent(params: {
           ...(toTimestamp !== undefined ? { to_timestamp: toTimestamp } : {}),
           range_label: rangeLabel,
           limit,
-          ...(params.cursor?.from_addresses ? { from_addresses: params.cursor.from_addresses } : {}),
+          ...(from_addresses?.length
+            ? { from_addresses }
+            : params.cursor?.from_addresses
+              ? { from_addresses: params.cursor.from_addresses }
+              : {}),
           ...(params.cursor?.to_addresses ? { to_addresses: params.cursor.to_addresses } : {}),
           window_from_block: fromBlock,
           window_to_block: windowToBlock,

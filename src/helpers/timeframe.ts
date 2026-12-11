@@ -51,6 +51,7 @@ const DATASET_BLOCK_TIMES: Record<string, number> = {
   'optimism-': 2,
   'arbitrum-': 0.25,
   'polygon-': 2,
+  'binance-': 3,
   'bsc-': 3,
   'avalanche-': 2,
   'fantom-': 1,
@@ -171,6 +172,7 @@ function estimateFromBlock(
   chainType: string,
   reason: EstimatedTimeframeResolution['reason'],
   headTimestamp?: number,
+  startBlock = 0,
 ) {
   assertBaseEstimateWithinCadence(
     dataset,
@@ -178,8 +180,8 @@ function estimateFromBlock(
     headTimestamp === undefined ? undefined : headTimestamp - seconds,
   )
   const blockTime = estimateBlockTime(dataset, chainType)
-  const blockCount = Math.floor(seconds / blockTime)
-  const fromBlock = Math.max(0, latestBlock - blockCount + 1)
+  const blockCount = Math.max(1, Math.floor(seconds / blockTime))
+  const fromBlock = Math.max(startBlock, latestBlock - blockCount + 1)
   return {
     from_block: fromBlock,
     to_block: latestBlock,
@@ -803,23 +805,85 @@ async function refineTimestampBoundary(params: {
   }
 
   let blockNumber = Math.max(startBlock, Math.min(headBlock, Math.floor(params.initialBlock)))
+  let bestLower: { blockNumber: number; blockTimestamp: number } | undefined
+  let bestUpper: { blockNumber: number; blockTimestamp: number } | undefined
+
+  const pickFromBracket = (
+    lower: { blockNumber: number; blockTimestamp: number },
+    upper: { blockNumber: number; blockTimestamp: number },
+  ): { blockNumber: number; blockTimestamp: number } => {
+    if (boundary === 'from') return lower.blockTimestamp >= targetTimestamp ? lower : upper
+    if (boundary === 'to') return upper.blockTimestamp <= targetTimestamp ? upper : lower
+    const lowerDelta = Math.abs(lower.blockTimestamp - targetTimestamp)
+    const upperDelta = Math.abs(upper.blockTimestamp - targetTimestamp)
+    return lowerDelta <= upperDelta ? lower : upper
+  }
 
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const blockTimestamp = await readTimestamp(blockNumber)
+    if (blockTimestamp <= targetTimestamp && (!bestLower || blockNumber > bestLower.blockNumber)) {
+      bestLower = { blockNumber, blockTimestamp }
+    }
+    if (blockTimestamp >= targetTimestamp && (!bestUpper || blockNumber < bestUpper.blockNumber)) {
+      bestUpper = { blockNumber, blockTimestamp }
+    }
+
+    if (bestLower && bestUpper && bestUpper.blockNumber - bestLower.blockNumber <= 1) {
+      if (boundary === 'nearest') {
+        return pickFromBracket(bestLower, bestUpper)
+      }
+      if (
+        boundary === 'from' &&
+        bestLower.blockTimestamp < targetTimestamp &&
+        bestUpper.blockTimestamp >= targetTimestamp
+      ) {
+        return bestUpper
+      }
+      if (
+        boundary === 'to' &&
+        bestLower.blockTimestamp <= targetTimestamp &&
+        bestUpper.blockTimestamp > targetTimestamp
+      ) {
+        return bestLower
+      }
+    }
+
     const deltaSeconds = targetTimestamp - blockTimestamp
     const closeEnough = Math.abs(deltaSeconds) <= verificationTolerance
 
     if (boundarySatisfied(boundary, blockTimestamp, targetTimestamp) && closeEnough) {
       if (boundary === 'nearest') {
+        const fromCandidate = blockTimestamp >= targetTimestamp ? await findTransition(blockNumber) : undefined
         const candidates = [{ blockNumber, blockTimestamp }]
-        for (const neighbor of [blockNumber - 1, blockNumber + 1]) {
-          if (neighbor < startBlock || neighbor > headBlock) continue
+        if (fromCandidate) {
+          candidates.push(fromCandidate)
+          if (fromCandidate.blockNumber > startBlock) {
+            try {
+              candidates.push({
+                blockNumber: fromCandidate.blockNumber - 1,
+                blockTimestamp: await readTimestamp(fromCandidate.blockNumber - 1),
+              })
+            } catch (error) {
+              if (error instanceof RequestCancelledError) throw error
+            }
+          }
+        } else {
+          const span = Math.max(2, Math.min(32, Math.ceil(verificationTolerance / Math.max(blockTime, 0.05)) + 2))
+          const rangeFrom = Math.max(startBlock, blockNumber - 1)
+          const rangeTo = Math.min(headBlock, blockNumber + span)
           try {
-            candidates.push({ blockNumber: neighbor, blockTimestamp: await readTimestamp(neighbor) })
+            const samples = await readTimestampRange(rangeFrom, rangeTo)
+            candidates.push(...samples)
           } catch (error) {
             if (error instanceof RequestCancelledError) throw error
-            // The verified current block remains a safe fallback when an
-            // adjacent block is temporarily unavailable.
+            for (const neighbor of [blockNumber - 1, blockNumber + 1]) {
+              if (neighbor < startBlock || neighbor > headBlock) continue
+              try {
+                candidates.push({ blockNumber: neighbor, blockTimestamp: await readTimestamp(neighbor) })
+              } catch (neighborError) {
+                if (neighborError instanceof RequestCancelledError) throw neighborError
+              }
+            }
           }
         }
         return candidates.sort((left, right) => {
@@ -832,12 +896,21 @@ async function refineTimestampBoundary(params: {
       return findTransition(blockNumber)
     }
 
-    const estimatedStep = Math.round(deltaSeconds / blockTime)
-    const signedMinimumStep = deltaSeconds > 0 ? 1 : -1
-    const step = estimatedStep === 0 ? signedMinimumStep : estimatedStep
-    const nextBlock = Math.max(startBlock, Math.min(headBlock, blockNumber + step))
+    let nextBlock: number
+    if (bestLower && bestUpper && bestUpper.blockNumber - bestLower.blockNumber > 1) {
+      nextBlock = Math.floor((bestLower.blockNumber + bestUpper.blockNumber) / 2)
+    } else {
+      const estimatedStep = Math.round(deltaSeconds / blockTime)
+      const signedMinimumStep = deltaSeconds > 0 ? 1 : -1
+      const step = estimatedStep === 0 ? signedMinimumStep : estimatedStep
+      nextBlock = Math.max(startBlock, Math.min(headBlock, blockNumber + step))
+    }
     if (nextBlock === blockNumber) break
     blockNumber = nextBlock
+  }
+
+  if (bestLower && bestUpper && bestUpper.blockNumber - bestLower.blockNumber <= 1) {
+    return pickFromBracket(bestLower, bestUpper)
   }
 
   throw new Error(`Could not verify ${boundary} timestamp boundary for ${dataset}`)
@@ -907,7 +980,10 @@ export async function resolveBlockAtTimestamp(
     )
   }
 
-  if (parsed.timestamp >= headTimestamp) {
+  if (
+    parsed.timestamp >= headTimestamp &&
+    !(boundary === 'from' && parsed.timestamp === headTimestamp && blockTime < 1)
+  ) {
     return {
       ...parsed,
       block_number: headBlock,
@@ -1181,12 +1257,21 @@ export async function resolveTimeframeOrBlocks(params: {
     }
 
     if (resolvedFromBlock > resolvedToBlock) {
+      const timestampsOrdered =
+        resolvedFrom !== undefined && resolvedTo !== undefined && resolvedFrom.timestamp <= resolvedTo.timestamp
       throw new ActionableError(
-        'from_timestamp resolves after to_timestamp.',
-        [
-          'Swap the timestamps so from_timestamp is earlier than to_timestamp.',
-          'Use portal_debug_resolve_time_to_block first if you want to inspect the resolved block numbers.',
-        ],
+        timestampsOrdered
+          ? 'No indexed blocks exist between from_timestamp and to_timestamp.'
+          : 'from_timestamp resolves after to_timestamp.',
+        timestampsOrdered
+          ? [
+              'Widen the timestamp window so it spans at least one block.',
+              'Use portal_debug_resolve_time_to_block to inspect the nearest blocks around those timestamps.',
+            ]
+          : [
+              'Swap the timestamps so from_timestamp is earlier than to_timestamp.',
+              'Use portal_debug_resolve_time_to_block first if you want to inspect the resolved block numbers.',
+            ],
         {
           from_timestamp: resolvedFrom?.normalized_input ?? from_timestamp,
           to_timestamp: resolvedTo?.normalized_input ?? to_timestamp,

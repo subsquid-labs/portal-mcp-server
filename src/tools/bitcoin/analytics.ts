@@ -3,7 +3,7 @@ import { z } from 'zod'
 
 import { resolveDataset, validateBlockRange } from '../../cache/datasets.js'
 import { PORTAL_URL } from '../../constants/index.js'
-import { fetchBitcoinBlockFees, satsToBtcString, totalBitcoinFees } from '../../helpers/bitcoin-fees.js'
+import { btcToSats, fetchBitcoinBlockFees, satsToBtcString, totalBitcoinFees } from '../../helpers/bitcoin-fees.js'
 import { detectChainType } from '../../helpers/chain.js'
 import { buildTableDescriptor } from '../../helpers/chart-metadata.js'
 import { createUnsupportedChainError } from '../../helpers/errors.js'
@@ -361,6 +361,11 @@ export function registerBitcoinAnalyticsTool(server: McpServer) {
       const txSizes: number[] = []
       const versions = new Map<number, number>()
 
+      let firstObservedBlockNum: number | undefined
+      let firstObservedTimestamp: number | undefined
+      let lastObservedBlockNum: number | undefined
+      let lastObservedTimestamp: number | undefined
+
       for (let i = 0; i < txResults.length; i++) {
         const block = txResults[i] as any
         const txs = block.transactions || []
@@ -377,19 +382,50 @@ export function registerBitcoinAnalyticsTool(server: McpServer) {
           versions.set(v, (versions.get(v) || 0) + 1)
         })
 
-        // Block time (gap between consecutive blocks)
+        const curNum = block.header?.number ?? block.number
+        const curTs = block.header?.timestamp ?? block.timestamp
+        if (typeof curNum === 'number' && typeof curTs === 'number' && Number.isFinite(curTs)) {
+          if (firstObservedBlockNum === undefined || curNum < firstObservedBlockNum) {
+            firstObservedBlockNum = curNum
+            firstObservedTimestamp = curTs
+          }
+          if (lastObservedBlockNum === undefined || curNum > lastObservedBlockNum) {
+            lastObservedBlockNum = curNum
+            lastObservedTimestamp = curTs
+          }
+        }
+
+        // Block time (gap between consecutive observed blocks)
         if (i > 0) {
           const prevBlock = txResults[i - 1] as any
+          const prevNum = prevBlock.header?.number ?? prevBlock.number
           const prevTs = prevBlock.header?.timestamp ?? prevBlock.timestamp
-          const curTs = block.header?.timestamp ?? block.timestamp
-          if (prevTs && curTs) {
-            blockTimes.push(curTs - prevTs)
+          if (typeof prevTs === 'number' && typeof curTs === 'number') {
+            const stepBlocks =
+              typeof prevNum === 'number' && typeof curNum === 'number' && curNum > prevNum ? curNum - prevNum : 1
+            const delta = curTs - prevTs
+            if (delta > 0) {
+              blockTimes.push(delta / stepBlocks)
+            }
           }
         }
       }
 
       const numBlocks = txResults.length
-      const avgBlockTime = blockTimes.length > 0 ? blockTimes.reduce((a, b) => a + b, 0) / blockTimes.length : 0
+      const spanBlockDiff =
+        firstObservedBlockNum !== undefined && lastObservedBlockNum !== undefined
+          ? lastObservedBlockNum - firstObservedBlockNum
+          : 0
+      const spanTimeDiff =
+        firstObservedTimestamp !== undefined && lastObservedTimestamp !== undefined
+          ? lastObservedTimestamp - firstObservedTimestamp
+          : 0
+      const avgBlockTime =
+        spanBlockDiff > 0 && spanTimeDiff > 0
+          ? spanTimeDiff / spanBlockDiff
+          : blockTimes.length > 0
+            ? blockTimes.reduce((a, b) => a + b, 0) / blockTimes.length
+            : 0
       const avgTxsPerBlock = numBlocks > 0 ? totalTxs / numBlocks : 0
       const avgTxSize = totalTxs > 0 ? totalSize / totalTxs : 0
       const avgBlockSize = numBlocks > 0 ? totalSize / numBlocks : 0
@@ -479,14 +515,15 @@ export function registerBitcoinAnalyticsTool(server: McpServer) {
 
           const addresses = new Set<string>()
           const scriptTypes = new Map<string, number>()
-          let totalOutputValue = 0
+          let totalOutputSats = 0n
           let totalOutputs = 0
 
           outputResults.forEach((block: any) => {
             ;(block.outputs || []).forEach((output: any) => {
               totalOutputs++
               if (output.scriptPubKeyAddress) addresses.add(output.scriptPubKeyAddress)
-              totalOutputValue += output.value || 0
+              const sats = btcToSats(output.value)
+              if (sats !== undefined) totalOutputSats += sats
 
               const sType = output.scriptPubKeyType || 'unknown'
               scriptTypes.set(sType, (scriptTypes.get(sType) || 0) + 1)
@@ -498,30 +535,46 @@ export function registerBitcoinAnalyticsTool(server: McpServer) {
           scriptTypes.forEach((count, type) => {
             scriptTypeBreakdown[type] = {
               count,
-              percentage: parseFloat(((count / totalOutputs) * 100).toFixed(1)),
+              percentage: totalOutputs > 0 ? parseFloat(((count / totalOutputs) * 100).toFixed(1)) : 0,
             }
           })
 
           const taprootCount = scriptTypes.get('witness_v1_taproot') || 0
           const segwitV0Count =
             (scriptTypes.get('witness_v0_keyhash') || 0) + (scriptTypes.get('witness_v0_scripthash') || 0)
+          const observedOutputBlocks = outputResults.length
+          const totalOutputValueBtc = Number(satsToBtcString(totalOutputSats))
 
           response.network_activity = {
-            blocks_sampled: outputMaxBlocks,
+            blocks_sampled: observedOutputBlocks,
             block_range: `${outputFrom}-${endBlock}`,
             sampled: sections.address_activity.sampled,
+            address_scope: 'output_recipients_only',
             unique_addresses: addresses.size,
             total_outputs: totalOutputs,
-            total_output_value_btc: parseFloat(totalOutputValue.toFixed(8)),
-            avg_outputs_per_block: parseFloat((totalOutputs / outputMaxBlocks).toFixed(1)),
+            total_output_value_btc: parseFloat(totalOutputValueBtc.toFixed(8)),
+            avg_outputs_per_block:
+              observedOutputBlocks > 0 ? parseFloat((totalOutputs / observedOutputBlocks).toFixed(1)) : 0,
           }
 
           response.script_type_adoption = {
-            taproot_percentage: parseFloat(((taprootCount / totalOutputs) * 100).toFixed(1)),
-            segwit_v0_percentage: parseFloat(((segwitV0Count / totalOutputs) * 100).toFixed(1)),
+            taproot_percentage: totalOutputs > 0 ? parseFloat(((taprootCount / totalOutputs) * 100).toFixed(1)) : 0,
+            segwit_v0_percentage: totalOutputs > 0 ? parseFloat(((segwitV0Count / totalOutputs) * 100).toFixed(1)) : 0,
             breakdown: scriptTypeBreakdown,
           }
+          sectionNotices.push(
+            'network_activity.unique_addresses counts output recipient addresses only (spending inputs are not queried).',
+          )
         } catch {
+          sections.address_activity = buildAnalysisSectionCoverage({
+            windowFromBlock: effectiveFrom,
+            windowToBlock: endBlock,
+            analyzedFromBlock: endBlock + 1,
+            analyzedToBlock: endBlock,
+          })
+          sectionNotices.push(
+            'Address activity and script type adoption are unavailable because the output scan failed; retry or use a smaller range.',
+          )
           response.network_activity = { error: 'Failed to fetch output data — try a smaller range' }
         }
       }
@@ -555,6 +608,7 @@ export function registerBitcoinAnalyticsTool(server: McpServer) {
           from_block: feeFrom,
           to_block: endBlock,
           transactions: totals.transactions,
+          transactions_scope: 'non_coinbase_only',
           total_fees_sats: totals.total_fee_sats.toString(),
           total_fees_btc: totalFeesBtc,
           total_fees_formatted: formatBTC(Number(totalFeesBtc)),
@@ -602,7 +656,9 @@ export function registerBitcoinAnalyticsTool(server: McpServer) {
       ]
       const feeScope =
         response.fee_analysis?.scope === 'sample'
-          ? `, fees from the latest ${response.fee_analysis.blocks_scanned} of ${analyzedBlocks} blocks`
+          ? Array.isArray(response.fee_analysis.excluded_blocks) && response.fee_analysis.excluded_blocks.length > 0
+            ? `, fees from ${response.fee_analysis.blocks_scanned} of ${analyzedBlocks} blocks`
+            : `, fees from the latest ${response.fee_analysis.blocks_scanned} of ${analyzedBlocks} blocks`
           : response.fee_analysis?.scope === 'unavailable'
             ? ', fees unavailable'
             : ''

@@ -39,6 +39,9 @@ type TopContractsCursorRequest = {
   window_from_block: number
   window_to_block: number
   range_label: string
+  from_lookup?: ResolvedBlockWindow['from_lookup']
+  to_lookup?: ResolvedBlockWindow['to_lookup']
+  estimated_timeframe?: ResolvedBlockWindow['estimated_timeframe']
 }
 
 const INITIAL_EVM_ANALYTICS_CHUNK_SIZE = 500
@@ -56,6 +59,7 @@ const evmAnalyticsCache = createQueryCache<{
     sample_transactions?: string[]
   }>
   totalTxs: number
+  failedTxs: number
   uniqueContracts: number
   autoChunked: boolean
   analyzedFromBlock: number
@@ -179,6 +183,11 @@ export function registerGetTopContractsTool(server: McpServer) {
                 : paginationCursor.request.timeframe
                   ? 'timeframe'
                   : 'block_range',
+            ...(paginationCursor.request.from_lookup ? { from_lookup: paginationCursor.request.from_lookup } : {}),
+            ...(paginationCursor.request.to_lookup ? { to_lookup: paginationCursor.request.to_lookup } : {}),
+            ...(paginationCursor.request.estimated_timeframe
+              ? { estimated_timeframe: paginationCursor.request.estimated_timeframe }
+              : {}),
           }
         : from_timestamp !== undefined || to_timestamp !== undefined || timeframe
           ? await resolveTimeframeOrBlocks({
@@ -199,7 +208,7 @@ export function registerGetTopContractsTool(server: McpServer) {
           ? `${resolvedWindow.from_lookup?.normalized_input ?? 'window start'} -> ${resolvedWindow.to_lookup?.normalized_input ?? 'window end'}`
           : (timeframe ?? `${num_blocks} blocks`))
 
-      const request = paginationCursor?.request ?? {
+      const request: TopContractsCursorRequest = paginationCursor?.request ?? {
         num_blocks,
         ...(timeframe ? { timeframe } : {}),
         ...(from_timestamp !== undefined ? { from_timestamp } : {}),
@@ -210,7 +219,11 @@ export function registerGetTopContractsTool(server: McpServer) {
         window_from_block: resolvedWindow.from_block,
         window_to_block: resolvedWindow.to_block,
         range_label: rangeLabel,
+        ...(resolvedWindow.from_lookup ? { from_lookup: resolvedWindow.from_lookup } : {}),
+        ...(resolvedWindow.to_lookup ? { to_lookup: resolvedWindow.to_lookup } : {}),
+        ...(resolvedWindow.estimated_timeframe ? { estimated_timeframe: resolvedWindow.estimated_timeframe } : {}),
       }
+      const effectiveIncludeDetails = request.include_details
 
       const effectiveMode = request.mode ?? mode
       const requestedFromBlock = request.window_from_block
@@ -237,22 +250,24 @@ export function registerGetTopContractsTool(server: McpServer) {
           transaction: {
             to: true,
             hash: true,
+            status: true,
           },
         },
         transactions: [{}], // Get all transactions
       }
 
-      // Count transactions per contract. Large EVM windows can exceed Portal's response-size cap,
+      // Count transactions per recipient. Large EVM windows can exceed Portal's response-size cap,
       // so we automatically scan them in smaller block chunks instead of failing the whole request.
       const cacheKey = stableCacheKey('evm-analytics', {
         dataset,
         from_block: analyzedFromBlock,
         to_block: latestBlock,
-        include_details,
+        include_details: effectiveIncludeDetails,
       })
       const { value: cachedScan } = await evmAnalyticsCache.getOrLoad(cacheKey, async () => {
         const contractCounts: Map<string, { count: number; samples: string[] }> = new Map()
         let totalTxs = 0
+        let failedTxs = 0
         let currentFrom = analyzedFromBlock
         let chunkSize = Math.min(INITIAL_EVM_ANALYTICS_CHUNK_SIZE, Math.max(1, latestBlock - analyzedFromBlock + 1))
         let autoChunked = false
@@ -263,6 +278,7 @@ export function registerGetTopContractsTool(server: McpServer) {
           let lastProcessedBlock: number | undefined
           const chunkCounts: Map<string, { count: number; samples: string[] }> = new Map()
           let chunkTotalTxs = 0
+          let chunkFailedTxs = 0
 
           try {
             const processed = await portalFetchStreamRangeVisit(
@@ -277,13 +293,17 @@ export function registerGetTopContractsTool(server: McpServer) {
                   const transactions =
                     (
                       record as {
-                        transactions?: Array<{ to?: string; hash?: string }>
+                        transactions?: Array<{ to?: string; hash?: string; status?: number }>
                       }
                     ).transactions || []
 
                   lastProcessedBlock = getRecordBlockNumber(record) ?? lastProcessedBlock
 
                   transactions.forEach((tx) => {
+                    if (tx.status === 0) {
+                      chunkFailedTxs++
+                      return
+                    }
                     chunkTotalTxs++
                     if (!tx.to) {
                       return
@@ -298,7 +318,7 @@ export function registerGetTopContractsTool(server: McpServer) {
                     const entry = chunkCounts.get(address)!
                     entry.count++
 
-                    if (include_details && tx.hash && entry.samples.length < 5) {
+                    if (effectiveIncludeDetails && tx.hash && entry.samples.length < 5) {
                       entry.samples.push(tx.hash)
                     }
                   })
@@ -307,22 +327,24 @@ export function registerGetTopContractsTool(server: McpServer) {
             )
 
             if (processed === 0 || lastProcessedBlock === undefined || lastProcessedBlock < currentFrom) {
-              break
+              currentFrom = plannedTo + 1
+              continue
             }
 
             totalTxs += chunkTotalTxs
+            failedTxs += chunkFailedTxs
             chunkCounts.forEach((chunkEntry, address) => {
               const merged = contractCounts.get(address) ?? { count: 0, samples: [] }
               merged.count += chunkEntry.count
 
-              if (include_details && chunkEntry.samples.length > 0 && merged.samples.length < 5) {
+              if (effectiveIncludeDetails && chunkEntry.samples.length > 0 && merged.samples.length < 5) {
                 merged.samples.push(...chunkEntry.samples.slice(0, 5 - merged.samples.length))
               }
 
               contractCounts.set(address, merged)
             })
 
-            currentFrom = lastProcessedBlock + 1
+            currentFrom = Math.max(lastProcessedBlock, plannedTo) + 1
           } catch (error) {
             // This attempt's counters are local and have not been merged.
             const recovery = getStreamRangeRecovery(error, currentFrom, plannedTo, {
@@ -345,8 +367,8 @@ export function registerGetTopContractsTool(server: McpServer) {
             return {
               address,
               transaction_count: data.count,
-              percentage: ((data.count / totalTxs) * 100).toFixed(2),
-              sample_transactions: include_details ? data.samples : undefined,
+              percentage: totalTxs > 0 ? ((data.count / totalTxs) * 100).toFixed(2) : '0.00',
+              sample_transactions: effectiveIncludeDetails ? data.samples : undefined,
             }
           })
           .sort(
@@ -361,6 +383,7 @@ export function registerGetTopContractsTool(server: McpServer) {
         return {
           sortedContracts,
           totalTxs,
+          failedTxs,
           uniqueContracts: contractCounts.size,
           autoChunked,
           analyzedFromBlock,
@@ -395,6 +418,12 @@ export function registerGetTopContractsTool(server: McpServer) {
       }
 
       const notices = getTimestampWindowNotices(resolvedWindow)
+      notices.push(
+        'Rankings count direct top-level transaction recipients (tx.to), which may include EOAs and exclude internal contract calls. Reverted transactions (status=0) are excluded.',
+      )
+      if (cachedScan.failedTxs > 0) {
+        notices.push(`Excluded ${cachedScan.failedTxs.toLocaleString()} reverted transactions (status=0).`)
+      }
       if (cachedScan.autoChunked) {
         notices.push(
           'Large activity windows were automatically scanned in smaller block chunks to stay within Portal response limits.',
@@ -446,7 +475,9 @@ export function registerGetTopContractsTool(server: McpServer) {
           ],
           top_contracts: pageItems,
         },
-        `Analyzed ${cachedScan.totalTxs.toLocaleString()} EVM transactions on ${networkLabel} across ${windowDescription}. Top contract: ${sortedContracts[0]?.address} (${sortedContracts[0]?.transaction_count} txs, ${sortedContracts[0]?.percentage}%)`,
+        sortedContracts[0]
+          ? `Analyzed ${cachedScan.totalTxs.toLocaleString()} EVM transactions on ${networkLabel} across ${windowDescription}. Top recipient: ${sortedContracts[0].address} (${sortedContracts[0].transaction_count} txs, ${sortedContracts[0].percentage}%)`
+          : `Analyzed ${cachedScan.totalTxs.toLocaleString()} EVM transactions on ${networkLabel} across ${windowDescription}. No direct transaction recipients found.`,
         {
           toolName: 'portal_evm_get_analytics',
           ...(notices.length > 0 ? { notices } : {}),
@@ -475,9 +506,9 @@ export function registerGetTopContractsTool(server: McpServer) {
             to_block: latestBlock,
             range_kind: resolvedWindow.range_kind,
             notes: [
-              include_details
-                ? 'Sample transaction hashes were included for ranked contracts.'
-                : 'Compact ranked-contract view.',
+              effectiveIncludeDetails
+                ? 'Sample transaction hashes were included for ranked recipients.'
+                : 'Compact ranked-recipient view.',
             ],
           }),
           ui: buildPortalUi({

@@ -98,7 +98,7 @@ function buildHyperliquidFillTable(params: { rowCount: number; includePnl: boole
     { key: 'side', label: 'Side', kind: 'dimension' },
     { key: 'px', label: 'Price', kind: 'metric', format: 'currency_usd', unit: 'USD', align: 'right' },
     { key: 'sz', label: 'Size', kind: 'metric', format: 'decimal', align: 'right' },
-    { key: 'fee', label: 'Fee', kind: 'metric', format: 'currency_usd', unit: 'USD', align: 'right' },
+    { key: 'fee', label: 'Fee', kind: 'metric', format: 'decimal', align: 'right' },
   ]
 
   if (params.includePnl) {
@@ -264,8 +264,6 @@ export function registerQueryHyperliquidFillsTool(server: McpServer) {
         : undefined
       let dataset = paginationCursor?.dataset ?? (network ? await resolveDataset(network) : 'hyperliquid-fills')
       assertHyperliquidDataset('portal_hyperliquid_query_fills', dataset, 'hyperliquidFills')
-      const userFilter = normalizeHyperliquidAddresses(user)
-      const builderFilter = normalizeHyperliquidAddresses(builder)
       if (paginationCursor) {
         dataset = paginationCursor.dataset
         timeframe = paginationCursor.request.timeframe
@@ -283,6 +281,8 @@ export function registerQueryHyperliquidFillsTool(server: McpServer) {
         include_builder_info = paginationCursor.request.include_builder_info
         response_format = paginationCursor.request.response_format
       }
+      const userFilter = normalizeHyperliquidAddresses(user)
+      const builderFilter = normalizeHyperliquidAddresses(builder)
       const requestedLimit = limit
       const pageLimit = Math.min(requestedLimit, SAFE_FILL_PAGE_SIZE)
       const effectiveResponseFormat = resolveDefaultResponseFormat(response_format)
@@ -502,7 +502,7 @@ export function registerQueryHyperliquidFillsTool(server: McpServer) {
           pagination: buildPaginationInfo(pageLimit, page.pageItems.length, nextCursor),
           ordering: buildChronologicalPageOrdering({
             sortedBy: 'block_number',
-            tieBreakers: ['time', 'coin', 'user'],
+            tieBreakers: ['fillIndex', 'hash'],
           }),
           freshness,
           coverage,

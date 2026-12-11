@@ -83,28 +83,45 @@ function flattenCreateTraces(records: unknown[], targetAddress: string): Deploym
           : readNestedString(trace, 'result', 'address')
       if (!resultAddress || resultAddress.toLowerCase() !== targetAddress) continue
 
+      const traceError = typeof trace.error === 'string' || trace.error === null ? trace.error : undefined
+      if (traceError !== undefined && traceError !== null && traceError !== '') continue
+
       const transactionIndex =
         typeof trace.transactionIndex === 'number'
           ? trace.transactionIndex
           : readNestedNumber(trace, 'transactionIndex')
       const tx = transactionIndex !== undefined ? transactionsByIndex.get(transactionIndex) : undefined
+      if (tx?.status === 0) continue
+
+      const txHash = typeof tx?.hash === 'string' ? tx.hash : undefined
+      const deployer =
+        typeof trace.createFrom === 'string' ? trace.createFrom : readNestedString(trace, 'action', 'from')
+      const deployedAddress = resultAddress.toLowerCase()
 
       matches.push({
+        chain_kind: 'evm',
+        record_type: 'contract_deployment',
+        primary_id: txHash
+          ? `${txHash}:${deployedAddress}`
+          : `${blockNumber ?? 'unknown'}:${transactionIndex ?? 0}:${deployedAddress}`,
+        ...(txHash ? { tx_hash: txHash } : {}),
+        ...(deployer ? { sender: deployer } : {}),
+        recipient: deployedAddress,
         block_number: blockNumber,
         timestamp,
         ...(timestamp !== undefined ? { timestamp_human: formatTimestamp(timestamp) } : {}),
-        transaction_hash: typeof tx?.hash === 'string' ? tx.hash : undefined,
+        transaction_hash: txHash,
         transaction_from: typeof tx?.from === 'string' ? tx.from : undefined,
         transaction_to: typeof tx?.to === 'string' || tx?.to === null ? (tx.to as string | null) : undefined,
         transaction_index: transactionIndex,
         transaction_status: typeof tx?.status === 'number' ? tx.status : undefined,
-        deployer: typeof trace.createFrom === 'string' ? trace.createFrom : readNestedString(trace, 'action', 'from'),
-        deployed_contract_address: resultAddress.toLowerCase(),
+        deployer,
+        deployed_contract_address: deployedAddress,
         gas_used:
           typeof trace.createResultGasUsed === 'string' || typeof trace.createResultGasUsed === 'number'
             ? trace.createResultGasUsed
             : readNestedString(trace, 'result', 'gasUsed'),
-        error: typeof trace.error === 'string' || trace.error === null ? trace.error : undefined,
+        error: traceError,
       })
     }
     return matches
@@ -223,23 +240,34 @@ export function registerContractDeploymentTool(server: McpServer) {
       const hasExplicitWindow =
         timeframe !== undefined ||
         from_block !== undefined ||
+        to_block !== undefined ||
         from_timestamp !== undefined ||
         to_timestamp !== undefined
       const head = await getBlockHead(dataset, false)
-      const resolvedBlocks = hasExplicitWindow
-        ? await resolveTimeframeOrBlocks({
-            dataset,
-            timeframe,
-            from_block,
-            to_block,
-            from_timestamp,
-            to_timestamp,
-          })
-        : {
+      const resolvedBlocks = !hasExplicitWindow
+        ? {
             from_block: Math.max(0, head.number - search_depth_blocks + 1),
             to_block: head.number,
             range_kind: 'block_range' as const,
           }
+        : to_block !== undefined &&
+            from_block === undefined &&
+            timeframe === undefined &&
+            from_timestamp === undefined &&
+            to_timestamp === undefined
+          ? {
+              from_block: Math.max(0, Math.min(to_block, head.number) - search_depth_blocks + 1),
+              to_block: Math.min(to_block, head.number),
+              range_kind: 'block_range' as const,
+            }
+          : await resolveTimeframeOrBlocks({
+              dataset,
+              timeframe,
+              from_block,
+              to_block: from_block !== undefined && to_block === undefined ? head.number : to_block,
+              from_timestamp,
+              to_timestamp,
+            })
 
       const { validatedToBlock: endBlock, head: validatedHead } = await validateBlockRange(
         dataset,

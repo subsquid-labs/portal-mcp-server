@@ -89,11 +89,22 @@ type EvmOhlcCursor = {
   window_end_exclusive: number
 }
 
+type SampleOrder = {
+  blockNumber: number
+  logIndex: number
+}
+
+function compareSampleOrder(left: SampleOrder, right: SampleOrder): number {
+  return left.blockNumber - right.blockNumber || left.logIndex - right.logIndex
+}
+
 type CandleAccumulator = {
   open: number | null
+  openOrder: SampleOrder | null
   high: number | null
   low: number | null
   close: number | null
+  closeOrder: SampleOrder | null
   base_volume_raw: bigint
   quote_volume_raw: bigint
   sample_count: number
@@ -125,6 +136,8 @@ type DecodedPriceSample = {
 }
 
 type RecentTradeCandidate = {
+  source: EvmOhlcSource
+  blockNumber: number
   timestamp: number
   timestamp_human: string
   tx_hash?: string
@@ -335,9 +348,11 @@ function getOrCreateBucket(buckets: Map<number, CandleAccumulator>, timestamp: n
   if (!bucket) {
     bucket = {
       open: null,
+      openOrder: null,
       high: null,
       low: null,
       close: null,
+      closeOrder: null,
       base_volume_raw: 0n,
       quote_volume_raw: 0n,
       sample_count: 0,
@@ -460,8 +475,9 @@ function getPriceFromV2Reserves(
 ): number | undefined {
   if (reserve0 <= 0n || reserve1 <= 0n) return undefined
 
-  const token0 = token0Decimals !== undefined ? Number(reserve0) / 10 ** token0Decimals : Number(reserve0)
-  const token1 = token1Decimals !== undefined ? Number(reserve1) / 10 ** token1Decimals : Number(reserve1)
+  const hasBothDecimals = token0Decimals !== undefined && token1Decimals !== undefined
+  const token0 = hasBothDecimals ? Number(reserve0) / 10 ** token0Decimals : Number(reserve0)
+  const token1 = hasBothDecimals ? Number(reserve1) / 10 ** token1Decimals : Number(reserve1)
   if (!Number.isFinite(token0) || !Number.isFinite(token1) || token0 <= 0 || token1 <= 0) return undefined
 
   const price = baseToken === 'token0' ? token1 / token0 : token0 / token1
@@ -510,16 +526,34 @@ function decodePriceSample(params: {
 
     const token0Delta = amount0In - amount0Out
     const token1Delta = amount1In - amount1Out
-    const token0Volume = toScaledNumber(token0Delta < 0n ? -token0Delta : token0Delta, params.token0Decimals)
-    const token1Volume = toScaledNumber(token1Delta < 0n ? -token1Delta : token1Delta, params.token1Decimals)
+    if (
+      token0Delta === 0n ||
+      token1Delta === 0n ||
+      (token0Delta > 0n && token1Delta > 0n) ||
+      (token0Delta < 0n && token1Delta < 0n)
+    ) {
+      return undefined
+    }
+    const hasBothDecimals = params.token0Decimals !== undefined && params.token1Decimals !== undefined
+    const token0Abs = token0Delta < 0n ? -token0Delta : token0Delta
+    const token1Abs = token1Delta < 0n ? -token1Delta : token1Delta
+    const token0PriceAmount = toScaledNumber(token0Abs, hasBothDecimals ? params.token0Decimals : undefined)
+    const token1PriceAmount = toScaledNumber(token1Abs, hasBothDecimals ? params.token1Decimals : undefined)
+    const token0Volume = toScaledNumber(token0Abs, params.token0Decimals)
+    const token1Volume = toScaledNumber(token1Abs, params.token1Decimals)
 
-    if (!Number.isFinite(token0Volume) || !Number.isFinite(token1Volume) || token0Volume <= 0 || token1Volume <= 0) {
+    if (
+      !Number.isFinite(token0PriceAmount) ||
+      !Number.isFinite(token1PriceAmount) ||
+      token0PriceAmount <= 0 ||
+      token1PriceAmount <= 0
+    ) {
       return undefined
     }
 
     return {
       kind: 'swap',
-      priceToken1PerToken0: token1Volume / token0Volume,
+      priceToken1PerToken0: token1PriceAmount / token0PriceAmount,
       token0Volume,
       token1Volume,
       token0Delta,
@@ -602,7 +636,18 @@ function buildRecentTradeRow(
   const price = formatPriceForOutput(
     baseTokenSide === 'token0' ? trade.priceToken1PerToken0 : 1 / trade.priceToken1PerToken0,
   )
-  const side = baseDelta === undefined ? 'unknown' : baseDelta < 0n ? 'buy' : baseDelta > 0n ? 'sell' : 'flat'
+  const side =
+    baseDelta === undefined
+      ? 'unknown'
+      : baseDelta === 0n
+        ? 'flat'
+        : trade.source === 'uniswap_v4_swap'
+          ? baseDelta > 0n
+            ? 'buy'
+            : 'sell'
+          : baseDelta < 0n
+            ? 'buy'
+            : 'sell'
 
   return {
     timestamp: trade.timestamp,
@@ -1265,8 +1310,8 @@ export function registerEvmOhlcTool(server: McpServer) {
       let head
 
       if (paginationCursor) {
-        seriesStartTimestamp = paginationCursor.window_start_timestamp
-        seriesEndExclusive = paginationCursor.window_end_exclusive
+        seriesStartTimestamp = Math.floor(paginationCursor.window_start_timestamp / intervalSeconds) * intervalSeconds
+        seriesEndExclusive = Math.ceil(paginationCursor.window_end_exclusive / intervalSeconds) * intervalSeconds
         resolvedWindow = await resolveTimeframeOrBlocks({
           dataset,
           from_timestamp: seriesStartTimestamp,
@@ -1458,7 +1503,10 @@ export function registerEvmOhlcTool(server: McpServer) {
         recentTradeCandidates.push(trade)
         if (recentTradeCandidates.length > tradeLimit * 4) {
           recentTradeCandidates.sort(
-            (left, right) => right.timestamp - left.timestamp || (right.log_index ?? 0) - (left.log_index ?? 0),
+            (left, right) =>
+              right.timestamp - left.timestamp ||
+              right.blockNumber - left.blockNumber ||
+              (right.log_index ?? 0) - (left.log_index ?? 0),
           )
           recentTradeCandidates.length = Math.min(recentTradeCandidates.length, tradeLimit * 2)
         }
@@ -1510,16 +1558,26 @@ export function registerEvmOhlcTool(server: McpServer) {
               totalSamples += 1
 
               const bucketTimestamp = Math.floor(timestamp / intervalSeconds) * intervalSeconds
+              const sampleOrder: SampleOrder = {
+                blockNumber: typeof blockNumber === 'number' ? blockNumber : 0,
+                logIndex: typeof log.logIndex === 'number' ? log.logIndex : 0,
+              }
 
               for (const baseSide of ['token0', 'token1'] as BaseTokenSide[]) {
                 const projected = projectPriceSample(sample, baseSide)
                 if (!projected) continue
 
                 const bucket = getOrCreateBucket(bucketsByBase[baseSide], bucketTimestamp)
-                if (bucket.open === null) bucket.open = projected.price
+                if (bucket.openOrder === null || compareSampleOrder(sampleOrder, bucket.openOrder) < 0) {
+                  bucket.open = projected.price
+                  bucket.openOrder = sampleOrder
+                }
                 bucket.high = bucket.high === null ? projected.price : Math.max(bucket.high, projected.price)
                 bucket.low = bucket.low === null ? projected.price : Math.min(bucket.low, projected.price)
-                bucket.close = projected.price
+                if (bucket.closeOrder === null || compareSampleOrder(sampleOrder, bucket.closeOrder) >= 0) {
+                  bucket.close = projected.price
+                  bucket.closeOrder = sampleOrder
+                }
                 bucket.base_volume_raw += projected.baseVolumeRaw
                 bucket.quote_volume_raw += projected.quoteVolumeRaw
                 bucket.sample_count += 1
@@ -1528,6 +1586,8 @@ export function registerEvmOhlcTool(server: McpServer) {
               if (sample.kind === 'swap') {
                 const counterparties = getTradeCounterparties(source as EvmOhlcSource, log)
                 pushRecentTradeCandidate({
+                  source: source as EvmOhlcSource,
+                  blockNumber: typeof blockNumber === 'number' ? blockNumber : 0,
                   timestamp,
                   timestamp_human: formatTimestamp(timestamp),
                   tx_hash: log.transactionHash,
@@ -1823,7 +1883,12 @@ export function registerEvmOhlcTool(server: McpServer) {
               .filter(
                 (trade) => trade.timestamp >= seriesStartTimestamp && trade.timestamp < indexedEvidenceEndExclusive,
               )
-              .sort((left, right) => right.timestamp - left.timestamp || (right.log_index ?? 0) - (left.log_index ?? 0))
+              .sort(
+                (left, right) =>
+                  right.timestamp - left.timestamp ||
+                  right.blockNumber - left.blockNumber ||
+                  (right.log_index ?? 0) - (left.log_index ?? 0),
+              )
               .slice(0, tradeLimit)
               .map((trade) =>
                 buildRecentTradeRow(
@@ -1865,7 +1930,11 @@ export function registerEvmOhlcTool(server: McpServer) {
                 ...(effectiveToken0Address ? { token0_address: effectiveToken0Address } : {}),
                 ...(effectiveToken1Address ? { token1_address: effectiveToken1Address } : {}),
               },
-              window_start_timestamp: Math.max(0, seriesStartTimestamp - durationSeconds),
+              window_start_timestamp:
+                Math.floor(
+                  Math.max(0, seriesStartTimestamp - Math.max(intervalSeconds, expectedBuckets * intervalSeconds)) /
+                    intervalSeconds,
+                ) * intervalSeconds,
               window_end_exclusive: seriesStartTimestamp,
             })
           : undefined

@@ -6,7 +6,19 @@ import { EVENT_SIGNATURES } from '../../constants/index.js'
 
 type EventInput = { name: string; indexed: boolean }
 
-const ADDRESS_INPUT_NAMES = new Set(['from', 'to', 'owner', 'spender', 'operator', 'sender', 'recipient', 'dst', 'src'])
+const ADDRESS_INPUT_NAMES = new Set([
+  'from',
+  'to',
+  'owner',
+  'spender',
+  'operator',
+  'sender',
+  'recipient',
+  'dst',
+  'src',
+  'account',
+  'authorizer',
+])
 
 const NUMERIC_INPUT_NAMES = new Set([
   'value',
