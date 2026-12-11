@@ -16,6 +16,7 @@ Hyperliquid analytics, candles, time series, wallet summaries, and timestamp loo
 - **Honest pagination metadata on tool errors.** `formatToolError` now reports `_pagination: { kind: "not_applicable" }` instead of `{ has_more: false }`, so a transient `429` or `529` error mid-walk never tells an agent the result set is exhausted. When a retryable error occurs on a call that passed a `cursor`, the error echoes `_pagination.retry_cursor` and includes an executable retry action with that cursor.
 - **Analytical tools.** Fixed minor bugs in analytical tools.
 - **Portal API compatibility and MCP SDK 2.5.0.** Updated `@modelcontextprotocol/server` and `@modelcontextprotocol/client` to `2.5.0`, added optional `PORTAL_API_KEY` bearer authentication for keyed Portal endpoints, added structured handling for Portal's `403` authorization/permission error taxonomy (including `payment_required`) and non-retryable `api_error` responses, preserved Portal's built-in block-time model for early Solana mainnet timestamp lookups, and refreshed chain explorer metadata.
+- **Bundled SQD skills `v1.1.1`.** Updated the bundled `portal` (1.6.6), `pipes-sdk` (1.6.6), `migrate-to-portal` (1.2.5), and `squid-perf` (1.1.16) skills to `subsquid-labs/skills@v1.1.1`, adding Pipes SDK `1.0.0`, Portal `v0.17.0`, and Substrate/Tron migration guidance.
 
 **Full Changelog**: https://github.com/subsquid-labs/portal-mcp-server/compare/v0.8.7...v0.8.8
 

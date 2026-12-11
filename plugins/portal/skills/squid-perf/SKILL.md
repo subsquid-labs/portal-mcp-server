@@ -4,7 +4,7 @@ description: Measure how long Squid SDK deployments took to sync, from their sqd
 license: Apache-2.0
 metadata:
   author: subsquid
-  version: "1.1.15"
+  version: "1.1.16"
   category: core
 ---
 

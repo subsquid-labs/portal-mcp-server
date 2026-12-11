@@ -106,22 +106,20 @@ PARTITION BY toYYYYMM(block_timestamp)
 
 ## Timestamp Handling
 
-**CRITICAL**: choose the column type first, then match the JS value to its precision. There is no blanket "always divide by 1000" rule — the divisor depends on the column's declared precision.
+**CRITICAL**: choose the column type first, then match the JS value format to the column type and ClickHouse server version:
 
-- **`DateTime`** (no precision arg) stores **seconds** since epoch → feed `Math.floor(d.timestamp.getTime() / 1000)`.
-- **`DateTime(3)` / `DateTime64(3)`** stores **milliseconds** → feed `d.timestamp.getTime()` undivided. ClickHouse parses the `DateTime(3)` column token as `DateTime64(3)`, so the stored ticks are epoch-**ms** and the raw `getTime()` value is already correct.
+- **`DateTime`** (CLI `1.0.0` default across `erc20Transfers`, `uniswapV3Swaps`, and `custom` with `eventMetadata`) stores **Unix seconds** → pass `Math.floor(d.timestamp.getTime() / 1000)`.
+- **`DateTime64(3, 'UTC')`** (e.g. Hyperliquid, or when millisecond precision is needed) → pass ISO strings (`d.timestamp.toISOString()`) with `date_time_input_format: 'best_effort'`. ClickHouse `26.8+` interprets numeric JSON inputs to `DateTime64` as seconds rather than milliseconds, so ISO strings avoid version-dependent 1970 dates.
 
 ```typescript
-// Column: DateTime  (seconds)
+// Column: DateTime (CLI 1.0.0 default — Unix seconds)
 timestamp: Math.floor(d.timestamp.getTime() / 1000),
 
-// Column: DateTime(3) / DateTime64(3)  (milliseconds) — the CLI default scaffold
-timestamp: d.timestamp.getTime(),  // do NOT divide
+// Column: DateTime64(3, 'UTC') (with date_time_input_format: 'best_effort')
+timestamp: d.timestamp.toISOString(),
 ```
 
-**Both** mismatches produce ~1970 dates: milliseconds into a seconds `DateTime`, *and* seconds into a millisecond `DateTime64(3)` (e.g. `1782669669` → `1970-01-21`). So a `1970-01-28`-style date only tells you the precision is mismatched — check the column type before deciding which way to convert.
-
-The `enrichEvents` helper emits **seconds** (matches a plain `DateTime`); the CLI's erc20/uniswap transformers emit `getTime()` ms (matches the `DateTime(3)` columns they generate).
+Older pre-1.0 CLI scaffolds created `DateTime(3)` columns expecting milliseconds. Whenever timestamps land near 1970, inspect `DESCRIBE TABLE <db>.<table>` before changing the conversion.
 
 ## Struct/Tuple Event Parameters
 

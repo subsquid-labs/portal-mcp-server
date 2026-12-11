@@ -8,15 +8,17 @@ Portal API streams over HTTP. Long-running syncs (millions of blocks) will inevi
 
 - Connection errors: `ETIMEDOUT`, `ECONNRESET`, `TypeError: terminated`, `fetch failed`
 - HTTP timeouts
-- Retryable statuses: `429`, `502`, `503`, `504`, `521`–`524`, `529` (since beta.7), and any response that carries `Retry-After` — including Portal's structured `overloaded` (`rate_limit_error`) and `availability_error` responses
+- Retryable statuses: `429`, `502`, `503`, `504`, `521`–`524`, `529`, and any response that carries `Retry-After` — including Portal's structured `overloaded` (`rate_limit_error`) and `availability_error` responses
 
 It honors the `Retry-After` header when Portal sends one (mandatory on `overloaded`), otherwise backs off on a fixed schedule (10ms → 100ms → 500ms → 2s → 10s → 20s, then 20s repeating). A network blip therefore does *not* kill the process — it shows up as a stalled sync with retry warnings (`HTTP request id:<n> will be retried in <ms> ms`).
+
+For EVM pipes that must stay live even during a prolonged Portal outage, use experimental `evmStream` with a JSON-RPC fallback source (`rpcFallback: true` in CLI `1.0.0`); see [SDK_FEATURES.md](SDK_FEATURES.md#evm-portal--rpc-fallback-evmstream).
 
 ### Stalled responses and the stall watchdog
 
 Two mechanisms report a pipe that is alive but not moving. Neither stops the process.
 
-**A response that stops sending data is cut and requested again** (beta.9+; before that the stream failed after 300 s). The limit is 30 s when Portal serves the response from real-time data and 150 s for archive data. The client logs a warning and asks for the rest from the block after the last one it parsed:
+**A response that stops sending data is cut and requested again.** The limit is 30 s when Portal serves the response from real-time data and 150 s for archive data. The client logs a warning and asks for the rest from the block after the last one it parsed:
 
 ```
 portal response stalled: no block for 30s, requesting again from block 21000042
@@ -35,7 +37,7 @@ evmPortalStream({
 })
 ```
 
-**The stall watchdog names the phase that is stuck** (beta.7+). After 120 s in one place the pipe logs a warning, then repeats it at a doubling interval capped at 15 minutes, so a stall of hours stays a handful of lines:
+**The stall watchdog names the phase that is stuck.** After 120 s in one place the pipe logs a warning, then repeats it at a doubling interval capped at 15 minutes, so a stall of hours stays a handful of lines:
 
 | Log line | Level | Meaning |
 |----------|-------|---------|
@@ -196,12 +198,20 @@ main()
 | CI/CD or one-off backfill | Bash restart loop |
 | Custom alerting on crash | Node.js wrapper |
 
+## Graceful Shutdown (Default in 1.0.0)
+
+`pipeTo()` handles `SIGTERM` and `SIGINT` by default with a `30s` timeout budget: it stops fetching, drains the in-flight batch, commits state, runs `shutdown.onShutdown`, and rejects with `PipelineStoppedError` (`E3001`) — or `PipelineShutdownTimeoutError` (`E3002`) if draining exceeds `timeout`.
+
+- Catch `instanceof PipelineStoppedError` around `await stream.pipeTo(...)` so supervisors see exit code `0` on intentional stops instead of restart-looping.
+- Keep `shutdown.timeout` below your supervisor/container `SIGKILL` grace period (CLI `1.0.0` sets `stop_grace_period: 40s` in `docker-compose.yml` and `exec node dist/index.js` in `Dockerfile` so `SIGTERM` reaches Node directly).
+- Targets no longer close externally supplied database/RPC clients; close them in `shutdown.onShutdown` or `finally`. Full options: [SDK_FEATURES.md](SDK_FEATURES.md#graceful-shutdown).
+
 ## Why Restarts Are Safe
 
-The Pipes SDK writes a sync cursor to `{database}.sync` after each batch commit, keyed by the pipe's `id` (since alpha.15; older versions used a static `'stream'` key). On restart:
+The Pipes SDK writes a sync cursor to `{database}.sync` after each batch commit, keyed by the pipe's `id`. On restart:
 
 1. SDK reads `sync` table → finds the last committed block for this pipe `id`
-2. Logs `"Resuming indexing from X block"`
+2. Logs `"Resuming indexing from block X"`
 3. Requests Portal data from block X onward
 4. Calls the target's `onRollback({ reason: 'recovery', safeCursor, store })` hook so rows written past the saved cursor can be removed before replay
 

@@ -16,7 +16,7 @@ When this skill runs from the SQD plugin, the plugin already connects this serve
 | VS Code | `{"servers": {"sqd-portal": {"type": "http", "url": "https://portal.sqd.dev/mcp"}}}` in `.vscode/mcp.json` |
 | Claude (web, desktop) | Add the [SQD connector](https://claude.ai/directory/connectors/sqd) from the Claude Directory |
 
-Other clients take the same URL as a streamable HTTP server. The [Portal MCP Server](https://docs.sqd.dev/en/ai/mcp-server) page has the current steps.
+Other clients take the same URL as a streamable HTTP server (opening it in a browser shows a setup page, and `/.well-known/mcp/server-card.json` serves a machine-readable Server Card). MCP server `0.8.7` (checked 2026-12-11 via `https://portal.sqd.dev/mcp/health`) also exposes the four SQD skills via the MCP Skills extension (`io.modelcontextprotocol/skills`) and auto-enables SQD Explorer for hosts advertising MCP Apps UI support. The [Portal MCP Server](https://docs.sqd.dev/en/ai/mcp-server) page has the current steps.
 
 If the skills were installed with `npx skills add`, add the MCP endpoint directly. The SQD plugins for Claude Code, Codex and Cursor bundle the same skills, so installing a plugin as well gives the agent two copies.
 
@@ -65,7 +65,15 @@ Send `Authorization: Bearer <key>`. Portal also accepts `x-api-key: <key>`. When
 
 Have the user configure the header in their own HTTP client or application. Do not read an existing key from the environment or files, or write it into a command or project configuration. The [Dedicated Portal key guide](https://docs.sqd.dev/en/sdk/squid-sdk/evm/guides/migration/portal-api-key) shows the supported client configuration.
 
-For Pipes SDK and current Squid SDK clients, authentication headers belong in the Portal client's `http.headers`. Keep any existing HTTP options beside `headers`, because `http` replaces the HTTP client settings as a whole. A squid still using `.setGateway()` has a separate v2 setup; see the `migrate-to-portal` skill. Ponder on Portal reads `PORTAL_API_KEY` and sends it as `x-api-key`.
+**Pipes SDK (`1.0.0`).** Pass `apiKey` directly in `portal` (sends `x-api-key`; an empty string `""` or `undefined` omits the header). If an endpoint requires `Authorization: Bearer` instead of `x-api-key`, pass it under `portal.http.headers` (`http` replaces the HTTP client settings as a whole, so keep options such as `retryAttempts` next to `headers`).
+
+**Squid SDK.** Portal accepts either `x-api-key` or `Authorization: Bearer`, but the option shape differs by processor package:
+- `@subsquid/evm-stream` and `@subsquid/solana-stream`: `.setPortal({ url, http: { headers: { 'x-api-key': key }, retryAttempts: Infinity } })` (`http` replaces the HTTP client settings as a whole; see [Dedicated Portal key](https://docs.sqd.dev/en/sdk/squid-sdk/evm/guides/migration/portal-api-key)).
+- `@subsquid/substrate-processor@^9` and `@subsquid/tron-processor@^1`: `.setPortal({ url, headers: { 'x-api-key': key } })` (`headers` sits directly on `PortalSettings`, with no `http` wrapper).
+
+A squid still on `.setGateway()` / `.setArchive()` uses a v2 gateway key only as a temporary bridge until v2 gateways shut down permanently on **January 10, 2027 at 12:00 UTC**; see the `migrate-to-portal` skill.
+
+**Ponder on Portal** reads `PORTAL_API_KEY` and sends it as `x-api-key`. The user configures and verifies keys directly.
 
 ## 6. Verify
 

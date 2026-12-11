@@ -1,13 +1,16 @@
 # EVM migration steps
 
-The EVM branch of `../SKILL.md`: an `@subsquid/evm-processor` squid becomes an `@subsquid/evm-stream` data source driven by `run()` from `@subsquid/batch-processor`. Do the steps in order, then return to `SKILL.md` for hot blocks, verification and the re-sync. A full before/after of one file is in `evm-example-diff.md`; compiler and runtime errors are in `common-errors.md`.
+The EVM branch of `../SKILL.md`: an `@subsquid/evm-processor` squid becomes an `@subsquid/evm-stream` data source driven by `run()` from `@subsquid/batch-processor`. Do the steps in order, then return to `SKILL.md` for hot blocks, verification and deployment. A full before/after of one file is in `evm-example-diff.md`; compiler and runtime errors are in `common-errors.md`.
 
 ## Step 1 — Swap packages
 
 ```bash
 npm uninstall @subsquid/evm-processor @subsquid/archive-registry
 npm i @subsquid/evm-stream @subsquid/evm-objects @subsquid/batch-processor @subsquid/logger
+npm i @subsquid/typeorm-store@^1.7.0
 ```
+
+`run()` needs `@subsquid/typeorm-store` 1.7.0 or later. Before 1.3.0, `tsc` fails with `Property 'transactHot2' is missing in type 'TypeormDatabase'`; 1.3.0 to 1.6.x compile and then crash on the first batch with `blocks must form a continues chain` (sic). A lockfile keeps the old version unless it is installed explicitly.
 
 If the handler makes direct RPC calls (contract state, Multicall):
 
@@ -142,11 +145,32 @@ const dataSource = new DataSourceBuilder()
   .build()
 ```
 
+**The data source depends on the dataset** (SKILL.md pre-flight step 2). All three builders share `setFields`, `addLog`/`addTransaction`/`addTrace`/`addStateDiff`, `includeAllBlocks`, `setBlockRange` and `build()`; only the endpoint call differs.
+
+| v2 squid | Portal metadata | Builder |
+|---|---|---|
+| gateway + RPC (real-time) | `"real_time": true` | `DataSourceBuilder` from `@subsquid/evm-stream`, as above |
+| gateway + RPC (real-time) | `"real_time": false` | `EvmFallbackDataSourceBuilder` from `@subsquid/squid-sdk/evm/fallback`: `.setDownstreamSources([{type: 'portal', url: PORTAL_URL}, {type: 'rpc', url: RPC_URL, network: '<slug>', rateLimit, rpc: {finalityConfirmation: N}}])`, with the Portal dataset URL, the chain RPC URL and the `rateLimit` the old `.setRpcEndpoint()` had. Portal alone stops at its own head, hours to days behind the chain. Use `@subsquid/squid-sdk` `0.9.0` or later (checked `0.9.1` on 2026-12-11 via `npm view @subsquid/squid-sdk version`): Portal retries 5 times (~13 s failover on a lost Portal), RPC retries after 1 s and 3 s honoring `Retry-After` (30 s timeout), switches back after `switchUpProbationMs` (3 min default), and exposes `sqd_fallback_source_refusals`. Since `0.8.0`, one fallback source serves only one open stream at a time (`run()` ends each stream automatically) |
+| gateway only (finalized) | any | `DataSourceBuilder`, with `supportHotBlocks: false` on the store |
+| any | `404` | `EvmRpcDataSourceBuilder` from `@subsquid/squid-sdk/evm/rpc`: `.setRpc({url: RPC_URL, network: '<slug>', rateLimit, rpc: {finalityConfirmation: N}, requestTimeout: 30_000, retryAttempts: Number.MAX_SAFE_INTEGER})` |
+
+The fallback and RPC builders need `npm i @subsquid/squid-sdk @subsquid/evm-rpc @subsquid/evm-normalization`. `rpc.finalityConfirmation` carries over `.setFinalityConfirmation(N)`, and an explicit value overrides the preset's. Without it, the source uses the preset's value where the `network` preset sets one (500 blocks on `polygon-mainnet`), and the node's `finalized` block otherwise. A standalone RPC source neither retries nor times out by default, unlike `.setRpcEndpoint()`, hence the explicit `requestTimeout` and `retryAttempts`. Up to `@subsquid/squid-sdk` 0.7.2 the RPC source matched `where` values case-sensitively against lowercase RPC data; require 0.8.0 or later, or write addresses, topics and sighashes in lowercase.
+
+Both RPC paths take the same trace and state-diff settings. `network` selects a shipped preset by slug or chain ID; the OP-stack presets turn on `useDebugApiForStateDiffs`. An OP-stack network without a shipped preset (Blast, for one) needs `method: {useDebugApiForStateDiffs: true}` set explicitly if the squid requests state diffs. Without a preset and without `rpc`/`method` overrides the source runs without block validation and logs a warning. Carry the old `.setRpcDataIngestionSettings()` trace options into `method`, which is merged over the preset:
+
+| `evm-processor` (`setRpcDataIngestionSettings`) | RPC source (`method`) |
+|---|---|
+| `preferTraceApi: true` | `useTraceApi: true` |
+| `useDebugApiForStateDiffs: true` | `useDebugApiForStateDiffs: true` |
+| `debugTraceTimeout: '20s'` | `debugTraceTimeout: '20s'` |
+
+A squid that requests traces or state diffs and drops these settings falls back to the default methods (`debug_traceBlockByHash` for traces, `trace_replayBlockTransactions` for state diffs), which some nodes don't serve.
+
 Full before/after for both starting shapes (recent `setGateway`/`setRpcEndpoint`/`setFinalityConfirmation` and the older `lookupArchive` + `setDataSource({archive, chain})`) is in `evm-example-diff.md`.
 
 Structural changes:
 
-1. **`setRpcEndpoint` / `setFinalityConfirmation` / `setDataSource` are gone.** Portal handles real-time delivery and finality. All three v2 shapes (`setGateway`/`setDataSource`) collapse to a single `.setPortal(...)` call. Both forms are valid: bare URL (`.setPortal('https://portal.sqd.dev/datasets/<slug>')`, matching the upstream EVM doc) or object form (`.setPortal({ url, http: { retryAttempts: Infinity } })`). Use the object form in production: `retryAttempts: Infinity` keeps the indexer waiting through a Portal outage. The default budget is 20 retries, about five minutes, from `@subsquid/evm-stream` 0.1.4 on; earlier releases gave up after about 33 seconds whatever was configured, so upgrade them.
+1. **`setRpcEndpoint` / `setFinalityConfirmation` / `setDataSource` are gone.** For the `DataSourceBuilder` rows of the table above (a real-time dataset, or a finalized-only squid), Portal handles real-time delivery and finality, and all three v2 shapes (`setGateway`/`setDataSource`) collapse to a single `.setPortal(...)` call. The fallback and RPC rows keep the RPC endpoint, its `rateLimit` and its finality setting in the RPC source instead. Both forms are valid: bare URL (`.setPortal('https://portal.sqd.dev/datasets/<slug>')`, matching the upstream EVM doc) or object form (`.setPortal({ url, http: { retryAttempts: Infinity } })`). Use the object form in production: `retryAttempts: Infinity` keeps the indexer waiting through a Portal outage. The default budget is 20 retries, about five minutes, from `@subsquid/evm-stream` 0.1.4 on; earlier releases gave up after about 33 seconds whatever was configured, so upgrade them.
 2. **`.addLog()` / `.addTransaction()` / `.addTrace()` / `.addStateDiff()` arguments are split into three keys.** Filters under `where`, related items under `include`, block range under `range`. The flat shape (`{ address, topic0, transaction: true, range }`) is rejected by the new type.
 3. **`.setFields({ evmLog: ... })` → `.setFields({ log: ... })`.** The selector key for log fields was renamed.
 4. **`.build()` must be called** at the end of the chain. Without it, calls like `getBlockStream` are not on the builder type.
@@ -210,7 +234,13 @@ import {RpcClient} from '@subsquid/rpc-client'
 
 const rpcClient = new RpcClient({
   url: process.env.RPC_URL!,
-  rateLimit: 100,
+  rateLimit: 10, // keep the squid's old .setRpcEndpoint() value
+  // what EvmBatchProcessor configured for its client; the RpcClient defaults are
+  // retryAttempts: 0 (the first 429/5xx stops the squid) and no request timeout
+  capacity: 10,
+  maxBatchCallSize: 100,
+  requestTimeout: 30_000,
+  retryAttempts: Number.MAX_SAFE_INTEGER,
 })
 
 run(dataSource, db, async (simpleCtx) => {
@@ -226,7 +256,7 @@ run(dataSource, db, async (simpleCtx) => {
 
 ## Step 7 — Field selection
 
-The new stream fetches **only** the fields listed in `.setFields()`. The v2 processor merged a default set (`log.address`, `log.topics`, `log.data`, `block.timestamp`, `transaction.from/to/hash`) into the user's selection — the new stream does not, and TypeScript enforces it.
+The new stream fetches **only** the fields listed in `.setFields()`. The v2 processor merged a default set into the user's selection: `block.timestamp`, `log.address`, `log.topics`, `log.data`, `transaction.from`, `transaction.to`, `transaction.hash`, `trace.error`, `stateDiff.prev`, `stateDiff.next`. The new stream does not, and TypeScript enforces it. Carry every default the handler reads into `fields`.
 
 Typical minimum for a log-indexing squid:
 

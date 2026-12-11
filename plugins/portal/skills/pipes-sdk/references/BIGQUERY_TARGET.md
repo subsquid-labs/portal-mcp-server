@@ -18,11 +18,15 @@ Reference for running the Pipes SDK BigQuery target in production: GCP prerequis
 
 ## Version Grounding
 
-Everything below was checked on **2026-11-11** against `@subsquid/pipes@1.0.0-beta.11`: the nine files under `src/targets/bigquery/` in the published tarball, which are identical to the repository at tag `pipes-v1.0.0-beta.11`. On that date npm `latest` was `1.0.0-beta.11` and the npm `beta` tag was `1.0.0-beta.4`; re-read `npm view @subsquid/pipes dist-tags --json` before pinning.
+Everything below was checked on **2026-12-11** against `@subsquid/pipes@1.0.0`: the nine files under `src/targets/bigquery/` in the published tarball. On that date npm `latest` was `1.0.0`; re-read `npm view @subsquid/pipes dist-tags --json` before pinning.
 
-The reference was first written from the beta.6 tarball. Between beta.6 and beta.11 three files changed (`git diff pipes-v1.0.0-beta.6 pipes-v1.0.0-beta.11 -- packages/pipes/src/targets/bigquery`): `bigquery-state.ts` pages fork history in pages of `maxRows`, `bigquery-store.ts` reports stalled appends, transport errors and retried calls through the pipe's logger, and `bigquery-target.ts` hands the store that logger. `tables.ts`, `bigquery-tracker.ts`, `utils.ts`, `index.ts`, `errors.ts` and `integration-helpers.ts` are unchanged.
-
-The upstream `main` branch is at the same version and carries the BigQuery tests next to the source (`bigquery-state.test.ts`, `bigquery-target.test.ts`, `bigquery-target.lifecycle.test.ts` and two integration tests gated behind `BIGQUERY_TEST_PROJECT`).
+Key changes between `1.0.0-beta.11` and `1.0.0`:
+- `bigquery-target.ts` now calls `store.closeStreams()` in `write()`'s `finally` (tearing down all per-table gRPC streams cleanly) and closes only an internally constructed `WriterClient`, leaving externally supplied clients open for the caller.
+- Rollback WAL rows preserve `state.lastCommittedFinalized` across mid-fork restarts instead of dropping the finalized floor to `null`.
+- Fork cleanup allows partial canonical windows (`upper = Math.max(canonicalTop, ownTop)`) instead of throwing `E1004`.
+- `#nextTimestamp()` seeds from `UNIX_MICROS(timestamp)` of the latest stored row so client timestamps stay monotonic across restarts even with clock skew.
+- `executeDml` now retries both `getQueryResults()` polling and BigQuery's transient mid-run job reasons (`backendError`, `internalError`, `jobBackendError`, `jobInternalError`, `rateLimitExceeded`, `jobRateLimitExceeded`).
+- Corrupt persisted cursors throw **E2214** (`STATE_CORRUPT`), and **E2211** checks both NULL and non-integer `range_low`/`range_high`.
 
 The published tarball ships `dist`, `src` (tests excluded), `package.json`, `README.md` and `LICENSE`, so it has no examples and no changelog. The repository's BigQuery example is `docs/examples/evm/16.bigquery.example.ts`; one of its comments is wrong for the current code (see [Stale comments in the source](#stale-comments-in-the-source)).
 
@@ -36,21 +40,21 @@ The published tarball ships `dist`, `src` (tests excluded), `package.json`, `REA
 
 ### Packages
 
-Both Google packages are **optional peer dependencies pinned to exact versions** in beta.11, so nothing installs them for you:
+Both Google packages are **optional peer dependencies** (`^8.3.0` and `^5.1.0` in `1.0.0`), so nothing installs them for you:
 
 ```bash
-pnpm add @subsquid/pipes@1.0.0-beta.11 \
+pnpm add @subsquid/pipes@1.0.0 \
          @google-cloud/bigquery@8.3.0 \
          @google-cloud/bigquery-storage@5.1.0
 ```
 
-> **Hold the exact pins.** `bigquery-store.ts` imports its row encoder from a non-public path inside the storage package — `@google-cloud/bigquery-storage/build/src/managedwriter/encoder.js`. A different minor can move that file and break the import at runtime, not at type-check.
+> **Pin `@google-cloud/bigquery-storage` tightly.** `bigquery-store.ts` imports its row encoder from a non-public path inside the storage package — `@google-cloud/bigquery-storage/build/src/managedwriter/encoder.js`. A newer minor can move that file and break the import at runtime, not at type-check.
 
 ### Import specifier
 
 `@subsquid/pipes/targets/bigquery` is the **only** specifier that resolves. The root `@subsquid/pipes` entry re-exports `./core` only, and `package.json` `exports` has no wildcard, so deep paths such as `@subsquid/pipes/targets/bigquery/tables.js` are unresolvable.
 
-Exported (beta.11 `index.ts`): `bigqueryTarget`, `BigQueryWriter`, `BigQuerySyncState`, `BigQueryTableRegistry`, `BIGQUERY_ERROR_CODES`, `BigQueryTargetError`, `ensureTrackedTable`, `partitioningWithDefaults`, `syncTableDdl`, `trackedTableDdl`, plus the types `BigQueryClients`, `BigQuerySettings`, `BigQueryStateOptions`, `PartitioningOptions`, `PartitioningSetting`, `SyncTableLocation`, `TrackedTable`.
+Exported (`1.0.0` `index.ts`): `bigqueryTarget`, `BigQueryWriter`, `BigQuerySyncState`, `BigQueryTableRegistry`, `BIGQUERY_ERROR_CODES`, `BigQueryTargetError`, `ensureTrackedTable`, `partitioningWithDefaults`, `syncTableDdl`, `trackedTableDdl`, plus the types `BigQueryClients`, `BigQuerySettings`, `BigQueryStateOptions`, `PartitioningOptions`, `PartitioningSetting`, `SyncTableLocation`, `TrackedTable`.
 
 Named in public signatures but **not** exported, so you cannot name them in your own types: `CommitTableStats` (the return of `commitBatch()` / `getBufferStats()`), `BigQueryStoreOptions` (third ctor arg of `BigQueryWriter`), `ProtoWriterFactory`, `TrackedTableLocation` (ctor arg of `BigQuerySyncState`), and everything in `utils.ts`. This only bites when hand-constructing the writer or state, or typing a `commitBatch()` result — a pipeline author needs `bigqueryTarget` and `TrackedTable` and nothing else.
 
@@ -63,7 +67,7 @@ Named in public signatures but **not** exported, so you cannot name them in your
 | `BigQuery` (REST) — you construct it | `bigquery.googleapis.com` | `CREATE TABLE` for tracked tables and the sync table, `getMetadata` schema validation, all `SELECT`s, all `DELETE` DML |
 | `managedwriter.WriterClient` (gRPC) — optional | `bigquerystorage.googleapis.com` | `createWriteStream`, `appendRows` for every data row and every WAL row |
 
-`BigQueryClients` is `{ bigquery: BigQuery; writer?: managedwriter.WriterClient }`. Omit `writer` and the target builds `new managedwriter.WriterClient({ projectId })` itself and closes it in `write()`'s `finally`; supply your own and the target never closes it — that is your job, and it is the cleaner shutdown story (see [What is NOT guaranteed](#what-is-not-guaranteed)). The source is explicit that the REST `apiEndpoint` is **not** forwarded to the writer: for a non-default endpoint you must construct `client.writer` yourself.
+`BigQueryClients` is `{ bigquery: BigQuery; writer?: managedwriter.WriterClient }`. In `1.0.0`, `write()` always calls `store.closeStreams()` in `finally` to close every per-table gRPC write stream. Omit `writer` and the target builds `new managedwriter.WriterClient({ projectId })` itself and closes it in `finally`; supply your own and the target leaves it open so you close it in `shutdown.onShutdown` or `finally`. The source is explicit that the REST `apiEndpoint` is **not** forwarded to the writer: for a non-default endpoint you must construct `client.writer` yourself.
 
 Both APIs must be enabled on the project.
 
@@ -100,7 +104,7 @@ Derive the permission set from what the target actually calls:
 
 ### Dataset location
 
-The target never sets a `location` on any client, query job, or table — grep the beta.11 BigQuery sources and there is none. Every job therefore inherits the dataset's location, which is fixed at dataset creation and cannot be changed afterwards.
+The target never sets a `location` on any client, query job, or table — grep the `1.0.0` BigQuery sources and there is none. Every job therefore inherits the dataset's location, which is fixed at dataset creation and cannot be changed afterwards.
 
 Decide before you create the dataset:
 
@@ -116,13 +120,13 @@ Develop against a scratch dataset in a sandbox project with a short table expira
 
 ## Minimal Working Pipe
 
-Base config shape: [SDK_FEATURES.md](SDK_FEATURES.md#bigquery). This example adds the operator-side steps the deep reference is about — dataset pre-creation, the BIGNUMERIC clamp, the microsecond timestamp, a rollback hook, and an explicit shutdown path. Every option name and hook signature is checked against `src/targets/bigquery/bigquery-target.ts`.
+Base config shape: [SDK_FEATURES.md](SDK_FEATURES.md#bigquery). This example adds the operator-side steps the deep reference is about — dataset pre-creation, the BIGNUMERIC clamp, the microsecond timestamp, a rollback hook, and graceful shutdown (`PipelineStoppedError`). Every option name and hook signature is checked against `src/targets/bigquery/bigquery-target.ts`.
 
 ```typescript
 import { BigQuery } from '@google-cloud/bigquery'
-import { managedwriter } from '@google-cloud/bigquery-storage'
+import { PipelineStoppedError } from '@subsquid/pipes'
 import { commonAbis, evmEventDecoder, evmPortalStream } from '@subsquid/pipes/evm'
-import { type BigQueryWriter, bigqueryTarget } from '@subsquid/pipes/targets/bigquery'
+import { bigqueryTarget } from '@subsquid/pipes/targets/bigquery'
 
 const PROJECT = process.env.BIGQUERY_PROJECT!
 const DATASET = process.env.BIGQUERY_DATASET ?? 'eth_transfers'
@@ -135,10 +139,6 @@ const asBignumeric = (v: bigint) => (v > BIGNUMERIC_INT_MAX ? null : v.toString(
 
 async function main() {
   const bigquery = new BigQuery({ projectId: PROJECT })
-  // Own the writer yourself so there is exactly one shutdown path — store.close() below
-  // tears down the per-table streams and this client. See "What is NOT guaranteed".
-  const writer = new managedwriter.WriterClient({ projectId: PROJECT })
-  let store: BigQueryWriter | undefined
 
   // The target creates TABLES, never the DATASET. This is the operator's one-time call, and
   // it needs bigquery.datasets.create on top of the roles listed under "Minimum IAM".
@@ -146,60 +146,59 @@ async function main() {
   const [exists] = await bigquery.dataset(DATASET).exists()
   if (!exists) await bigquery.createDataset(DATASET, { location: LOCATION })
 
-  await evmPortalStream({
-    id: 'erc20-transfers',                       // this id keys the WAL cursor — renaming it orphans progress
-    portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet' },
-    outputs: evmEventDecoder({
-      range: { from: 21_000_000, to: 21_100_000 },
-      events: { transfers: commonAbis.erc20.events.Transfer },
-    }),
-  }).pipeTo(
-    bigqueryTarget({
-      client: { bigquery, writer },
-      dataset: DATASET,
-      tables: [
-        {
-          table: 'transfers',
-          blockNumberColumn: 'block_number',
-          schema: [
-            { name: 'block_number', type: 'INT64', mode: 'REQUIRED' },
-            { name: 'log_index', type: 'INT64', mode: 'REQUIRED' },
-            { name: 'block_timestamp', type: 'TIMESTAMP', mode: 'REQUIRED' },
-            { name: 'token', type: 'STRING', mode: 'REQUIRED' },
-            { name: 'from', type: 'STRING', mode: 'REQUIRED' },
-            { name: 'to', type: 'STRING', mode: 'REQUIRED' },
-            { name: 'amount', type: 'BIGNUMERIC', mode: 'NULLABLE' },
-            { name: 'amount_raw', type: 'STRING', mode: 'REQUIRED' },
-          ],
-          clusterBy: ['token', 'from'],          // frozen at CREATE TABLE — see [Choosing cluster keys](#choosing-cluster-keys)
+  try {
+    await evmPortalStream({
+      id: 'erc20-transfers',                       // this id keys the WAL cursor — renaming it orphans progress
+      portal: 'https://portal.sqd.dev/datasets/ethereum-mainnet',
+      outputs: evmEventDecoder({
+        range: { from: 21_000_000, to: 21_100_000 },
+        events: { transfers: commonAbis.erc20.events.Transfer },
+      }),
+    }).pipeTo(
+      bigqueryTarget({
+        client: { bigquery },                      // omitting writer lets the target create and close it in finally
+        dataset: DATASET,
+        tables: [
+          {
+            table: 'transfers',
+            blockNumberColumn: 'block_number',
+            schema: [
+              { name: 'block_number', type: 'INT64', mode: 'REQUIRED' },
+              { name: 'log_index', type: 'INT64', mode: 'REQUIRED' },
+              { name: 'block_timestamp', type: 'TIMESTAMP', mode: 'REQUIRED' },
+              { name: 'token', type: 'STRING', mode: 'REQUIRED' },
+              { name: 'from', type: 'STRING', mode: 'REQUIRED' },
+              { name: 'to', type: 'STRING', mode: 'REQUIRED' },
+              { name: 'amount', type: 'BIGNUMERIC', mode: 'NULLABLE' },
+              { name: 'amount_raw', type: 'STRING', mode: 'REQUIRED' },
+            ],
+            clusterBy: ['token', 'from'],          // frozen at CREATE TABLE — see [Choosing cluster keys](#choosing-cluster-keys)
+          },
+        ],
+        onData: async ({ store, data, ctx }) => {
+          ctx.logger.debug(`batch: ${data.transfers.length} transfers`)   // ctx is only { logger, profiler }
+          store.insert(
+            'transfers',
+            data.transfers.map((t) => ({
+              block_number: t.block.number,
+              log_index: t.rawEvent.logIndex,
+              block_timestamp: t.timestamp.getTime() * 1000,              // microseconds — see the TIMESTAMP rule
+              token: t.rawEvent.address,
+              from: t.event.from,
+              to: t.event.to,
+              amount: asBignumeric(t.event.value),                        // NULL when out of BIGNUMERIC range
+              amount_raw: t.event.value.toString(),
+            })),
+          )
         },
-      ],
-      onStart: async (ctx) => {
-        store = ctx.store                        // the only handle you get; needed to close cleanly
-      },
-      onData: async ({ store, data, ctx }) => {
-        ctx.logger.debug(`batch: ${data.transfers.length} transfers`)   // ctx is only { logger, profiler }
-        store.insert(
-          'transfers',
-          data.transfers.map((t) => ({
-            block_number: t.block.number,
-            log_index: t.rawEvent.logIndex,
-            block_timestamp: t.timestamp.getTime() * 1000,              // microseconds — see the TIMESTAMP rule
-            token: t.rawEvent.address,
-            from: t.event.from,
-            to: t.event.to,
-            amount: asBignumeric(t.event.value),                          // NULL when out of BIGNUMERIC range
-            amount_raw: t.event.value.toString(),
-          })),
-        )
-      },
-      onBeforeRollback: async ({ cursor }) => {
-        console.log(`reorg -> rolling back to block ${cursor.number}`)
-      },
-    }),
-  )
-
-  store?.close()   // the target never calls this; without it the gRPC streams stay open
+        onBeforeRollback: async ({ cursor }) => {
+          console.log(`reorg -> rolling back to block ${cursor.number}`)
+        },
+      }),
+    )
+  } catch (err) {
+    if (!(err instanceof PipelineStoppedError)) throw err
+  }
 }
 
 void main()
@@ -209,7 +208,7 @@ void main()
 BIGQUERY_PROJECT=my-gcp-project BIGQUERY_DATASET=eth_transfers pnpm tsx src/index.ts
 ```
 
-`bigqueryTarget` returns a core `Target<T>`, so it goes into `.pipeTo(...)` like any other target. It does **not** set `requiresFinalizedStream`, so it reads the hot stream and handles reorgs itself — unlike Parquet (see [SDK_FEATURES.md](SDK_FEATURES.md#finalized-only-target-semantics-beta2)).
+`bigqueryTarget` returns a core `Target<T>`, so it goes into `.pipeTo(...)` like any other target. It does **not** set `requiresFinalizedStream`, so it reads the hot stream and handles reorgs itself — unlike Parquet (see [SDK_FEATURES.md](SDK_FEATURES.md#custom--finalized-only-targets-createtarget)).
 
 ## Settings Surface
 
@@ -277,7 +276,7 @@ export type TrackedTable = {
 
 `query<T>(sql, params)` and `executeDml(sql, params)` are safe to call yourself. Both are plain retried BigQuery jobs that touch neither the buffer nor the WAL — use `query()` from `onStart` for one-time DDL on derived tables or views (there is no `executeFiles`-style SQL-file bootstrap as in the ClickHouse target) and for lookup reads. Any DML you issue yourself against a tracked table is invisible to the WAL and will not be replayed or undone.
 
-`close()` is never called by the target — see [What is NOT guaranteed](#what-is-not-guaranteed) — so it is yours to call on shutdown.
+`closeStreams()` is called automatically by the target in `write()`'s `finally` (and `writer.close()` is called too when the target created the `WriterClient`). If you pass your own `client.writer`, close it yourself in `shutdown.onShutdown` or `finally`.
 
 ## Schema and Type Mapping
 
@@ -350,7 +349,7 @@ There is exactly one choice: which INT64 column carries the block height. The ge
 PARTITION BY RANGE_BUCKET(`block_number`, GENERATE_ARRAY(0, 100000000, 10000))
 ```
 
-There is no time-partitioning code path in beta.11. The column is rewritten to `INT64 NOT NULL` in both the DDL and the proto descriptor. The `NOT NULL` is load-bearing: SQL three-valued logic means a `NULL` block number never matches the fork `DELETE` predicate, so such a row would survive every reorg cleanup forever.
+There is no time-partitioning code path in `1.0.0`. The column is rewritten to `INT64 NOT NULL` in both the DDL and the proto descriptor. The `NOT NULL` is load-bearing: SQL three-valued logic means a `NULL` block number never matches the fork `DELETE` predicate, so such a row would survive every reorg cleanup forever.
 
 > **Only the auto-create branch checks that the column is in your `schema`.** `assertSchemaIncludesPartitionColumn` runs inside `trackedTableDdl`, which is reached only on the `getMetadata` 404. Against a table that already exists — the normal case after the first deploy — a `blockNumberColumn` missing from `schema` passes every startup check: the partition and INT64/NOT-NULL assertions read the *live* table, and `assertSchemaMatches` iterates only the columns you declared. The proto descriptor is then built without that column and every batch fails at the first commit, after the WAL pre-commit row is already durable — as **E2213** when BigQuery reports the rejection per row, otherwise as a raw proto-descriptor error carrying no `E22xx` code. Declare it.
 
@@ -429,7 +428,7 @@ Four WAL states are encoded as `(op, committed)` pairs: `(commit,false)` IN_FLIG
 
 **One sync table can serve many pipes.** Every sync read, WAL write and cleanup filters on the cursor key, so distinct ids never see or evict each other's rows. What cannot be shared is a *tracked* table. `settings.state.table` is part of the progress identity just like the id: pointing an existing pipe at a different sync table looks like a fresh run and trips E2212 against its non-empty tracked tables.
 
-**Resume reads exactly one row:** `SELECT * FROM sync WHERE id = @id ORDER BY timestamp DESC LIMIT 1`. That `timestamp` is a **client wall-clock** value generated per process (`nowMicros()`), monotonic only within one process, despite the DDL declaring a server-side default.
+**Resume reads exactly one row:** `SELECT * FROM sync WHERE id = @id ORDER BY timestamp DESC LIMIT 1`. That `timestamp` is a **client wall-clock** value (`#nextTimestamp()`), seeded on startup from `UNIX_MICROS(timestamp)` of the latest stored row so it stays strictly monotonic across restarts even under clock skew, despite the DDL declaring a server-side default.
 
 **Orphan refusal (E2212).** If the sync table has no rows for this id but any tracked table still holds data, the target refuses to start rather than replaying from the initial cursor and duplicating everything. To deliberately reset: truncate or drop the tracked tables as well as clearing the sync rows. The error message lists the exact FQNs.
 
@@ -477,8 +476,8 @@ Before writing a rollback hook:
 - **Every row's `blockNumberColumn` value must fall inside the batch's block range.** Both cleanup paths are pure range predicates on that column, and the range comes from the cursor, never from the rows — `insert()` validates the table name only and never inspects row contents. A row written with a block number outside the batch being committed — a rolled-up aggregate pinned to a fixed height, a `0` sentinel, a per-entity "latest state" row — is invisible to every fork `DELETE` and every recovery `DELETE`, survives all of them, and is written again on the next restart. The same applies to anything `onStart` inserts: those rows flush inside the first batch's commit and inherit its range.
 - **`onBeforeRollback` cannot veto the rollback.** It runs *after* the IN_FLIGHT_ROLLBACK row is durable. If it throws, the `DELETE`s do not run in this process — but the next `getCursor()` executes exactly that range anyway.
 - **The sync table is not rewritten on a fork.** Two new rows are appended; prior COMMITTED rows above the safe cursor stay.
-- **Both rollback WAL rows persist `finalized: undefined` and an empty `rollbackChain`.** A restart immediately after a reorg resumes with `finalized: null`; the source rebuilds its watermark from the Portal, so this is not corruption, but the persisted finalized floor is lost. **The empty chain also makes rollback and recovery rows inert for fork resolution** — `resolveForkCursor` skips any record with an empty `rollbackChain`, so a second fork resolves only against older COMMITTED rows, whose chains may describe blocks the first rollback already deleted. Effective fork depth is the retained COMMITTED history, not the retained row count.
-- **`upper` is `max(canonicalBlocks[].number)`.** If it is below the persisted cursor the target throws `PortalContractViolationError` (E1004) rather than deleting a partial range.
+- **Rollback WAL rows preserve `state.lastCommittedFinalized` and write an empty `rollbackChain`.** Preserving `finalized` keeps the source's finalized floor intact across a mid-fork restart (previously dropped to `undefined`). **The empty chain still makes rollback and recovery rows inert for fork resolution** — `resolveForkCursor` skips any record with an empty `rollbackChain`, so a second fork resolves only against older COMMITTED rows, whose chains may describe blocks the first rollback already deleted. Effective fork depth is the retained COMMITTED history, not the retained row count.
+- **`upper` is `Math.max(canonicalTop, ownTop)`.** A partial canonical window below the target's own tip still cleans up everything written through `ownTop` rather than failing on a partial range.
 - **Fork depth is bounded by retained sync history and by the finalized floor.** Fork resolution reads every committed row for the id, newest-first, in pages of `maxRows`; `cleanupOldRows` keeps only `maxRows` (default 10_000) per id, so a fork normally costs one query. The search never goes below the highest finalized block those rows persisted, because finalized data is not rolled back. A fork deeper than either bound resolves to `null` and the pipe dies with `ForkCursorMissingError` (E1003) — a retention problem that presents as a fork bug, and one that needs a [manual rewind](#manual-rewind) to clear.
 
 ### Crash recovery
@@ -495,7 +494,7 @@ The recovery `DELETE` uses **inclusive bounds on both ends** (`>= @low AND <= @h
 
 **Neither rollback hook fires during crash recovery.** `onBeforeRollback` and `onAfterRollback` run only on the fork path, inside `resolveFork`. The recovery `DELETE` is issued inside `getCursor()` with no hook, no metric, and no log line beyond the `Crash recovery (id=…)` warning. Anything your rollback hook does — cleaning a derived table, invalidating a cache, notifying downstream — will not happen after a crash. The only cleanup that runs on both paths is the bounded `DELETE` on the tables listed in `tables[]`, so every table whose rows are block-attributable must be listed there, including aggregate tables you write from `onData`.
 
-**A crash mid-rollback is safe; a corrupt in-flight row is not.** If `range_low`/`range_high` are NULL the target throws **E2211** and tells you to inspect the sync table by hand.
+**A crash mid-rollback is safe; a corrupt WAL row is not.** If `range_low`/`range_high` are missing or invalid the target throws **E2211**; if a persisted cursor JSON cannot be parsed safely it throws **E2214** (`STATE_CORRUPT`) without running recovery. Both tell you to inspect the sync table by hand.
 
 > **This recovery DELETE — not the stream offsets — is what prevents duplicates across a restart.** Every process opens a new Committed stream at `nextOffset: 0`, so offsets carry no meaning across restarts. Within a process a failed chunk is re-sent at the same offset and the code *relies on* BigQuery deduping it: the SDK asserts that in a comment, nothing verifies it, and `isTransientError` does not include gRPC 6 `ALREADY_EXISTS`, so if the server rejects the duplicate offset instead of deduping, the retry is classified fatal and the pipe stops. Treat in-process retries as best-effort with a fatal failure mode, not as proven exactly-once. If the recovery `DELETE` itself fails (permissions, quota, a cost limit) the target throws and the tracked tables keep the partial write until a retry succeeds.
 
@@ -526,19 +525,19 @@ With the pipe stopped:
 | Retried — 9 attempts (1 initial + `retries: 8`), 250 ms doubled per attempt with ±50 % jitter, ~64 s of backoff on average (~32 s best case, ~96 s worst) | Not retried at all |
 |-----------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------|
 | `createWriteStream` | `createStreamConnection` |
-| `appendRows` | `job.getQueryResults()` (only job *creation* is retried) |
-| `createQueryJob` (all DML) | the sync-table `CREATE` |
-| `query` (all SELECTs) | both `ensureTrackedTable` calls (`getMetadata` and the `CREATE`) |
+| `appendRows` | the sync-table `CREATE` |
+| `executeDml` (both job creation and `getQueryResults()` polling, including transient mid-run job failures) | both `ensureTrackedTable` calls (`getMetadata` and the `CREATE`) |
+| `query` (all SELECTs) | |
 
-Transient means gRPC 4 (DEADLINE_EXCEEDED), 8 (RESOURCE_EXHAUSTED), 10 (ABORTED), 13 (INTERNAL), 14 (UNAVAILABLE), or HTTP 429/500/502/503/504 — found **anywhere in the cause chain**.
+Transient means gRPC 4 (DEADLINE_EXCEEDED), 8 (RESOURCE_EXHAUSTED), 10 (ABORTED), 13 (INTERNAL), 14 (UNAVAILABLE), HTTP 429/500/502/503/504, or BigQuery mid-run job `errors[].reason` in `backendError`, `internalError`, `jobBackendError`, `jobInternalError`, `rateLimitExceeded`, `jobRateLimitExceeded` — found **anywhere in the cause chain**.
 
-Fatal and pipe-stopping: every `E2201`–`E2213`, plus `INVALID_ARGUMENT` / `NOT_FOUND` / schema mismatch from the API. **A fatal error on the commit path is a crash loop, not a one-off.** The batch never reaches COMMITTED, so every restart re-runs the recovery `DELETE`, re-fetches the same blocks and fails identically. Stop the supervisor and fix the schema or the row values; restarting cannot clear it. Each restart also opens a new Committed write stream per tracked table — streams are never finalized and the target never calls `close()` — so a loop left running burns write-stream quota and can escalate a schema bug into `RESOURCE_EXHAUSTED` on the same tables.
+Fatal and pipe-stopping: every `E2201`–`E2214`, plus `INVALID_ARGUMENT` / `NOT_FOUND` / schema mismatch from the API. **A fatal error on the commit path is a crash loop, not a one-off.** The batch never reaches COMMITTED, so every restart re-runs the recovery `DELETE`, re-fetches the same blocks and fails identically. Stop the supervisor and fix the schema or the row values; restarting cannot clear it. Although `1.0.0` closes per-table streams in `finally`, a crash loop left running still burns write-stream and DML quota on every restart.
 
 Non-fatal by design: `cleanupOldRows` failures are logged as a warning and swallowed; a transient gRPC error that the storage client delivers a second time as a connection `'error'` event is caught by a listener so it cannot kill the process. The listener logs it as the warning `write stream for <table> reported a transport error`; the client reconnects on the next `appendRows` attempt.
 
-A retried call that then succeeds logs one warning, `<call> succeeded after N retries`, where `<call>` is `appendRows(<table>, offset=<n>)`, `createWriteStream(<table>)`, `createQueryJob` or `query`. A call that exhausts the budget logs nothing there and throws.
+A retried call that then succeeds logs one warning, `<call> succeeded after N retries`, where `<call>` is `appendRows(<table>, offset=<n>)`, `createWriteStream(<table>)`, `executeDml` or `query`. A call that exhausts the budget logs nothing there and throws.
 
-**Close failures are not swallowed on the path that runs.** The best-effort try/catch around `writer.close()` and `connection.close()` lives in `BigQueryWriter.close()`, which the target never calls. The target's own `finally` calls `writer.close()` on the `WriterClient` unguarded, so a throw there propagates and — being in a `finally` — replaces the error that actually ended the write loop.
+**Close failures:** `store.closeStreams()` wraps each stream close in a best-effort try/catch so a stream-close error never masks the error that ended `write()`. When the target owns an internally created `WriterClient`, its `writer.close()` call in `finally` is unguarded.
 
 ### Observability
 
@@ -567,14 +566,13 @@ A retried call that then succeeds logs one warning, `<call> succeeded after N re
 - **No schema evolution.** No `ALTER TABLE` path at all.
 - **No cross-restart AppendRows dedupe, and no verified in-process dedupe.** The `bigquery-target.ts` docblock states exactly-once as design intent; the code re-sends the same offset and does not check for or retry an already-exists response. Covered above.
 - **The DML-on-freshly-streamed-rows claim is the SDK's design intent, not a verified property.** The source asserts that a 2025 BigQuery GA closed the historic 30–90 minute DML lockout on recently streamed rows. The code neither verifies this nor degrades gracefully. If DML on recent rows is blocked in your project or region, the fork `DELETE` fails and the whole reorg path stops. The only evidence is an integration test gated behind `BIGQUERY_TEST_PROJECT`.
-- **`BigQueryWriter.close()` is never called by the target.** Only an internally-constructed `WriterClient` is closed, in `write()`'s `finally`; the per-table stream connections that `close()` tears down are left open. ClickHouse and Parquet targets do call `store.close()`; BigQuery does not. After a bounded range completes, or on SIGTERM, those gRPC connections stay open and the Node process may not exit — which reads as "the pipe is stuck" to whoever is watching. There is no `onEnd` hook either. Capture the `store` handle in `onStart`, pass your own `client.writer` so the target does not also close it, and call `store.close()` from your shutdown path and after `pipeTo(...)` resolves.
+- **Externally supplied clients stay open.** In `1.0.0`, `write()` closes every per-table gRPC write stream (`store.closeStreams()`) and any internally created `WriterClient`, but never closes a `client.writer` or `client.bigquery` that you constructed — close those in `shutdown.onShutdown` or `finally`.
 
 ### Stale comments in the source
 
 Do not quote these as behaviour:
 
-- `tables.ts` says the sync `timestamp` is assigned server-side, and `bigquery-state.ts`'s `#streamRollbackRecords` justifies its paging cutoff the same way. Both are wrong: the value comes from `nowMicros()` on the client.
-- `bigquery-state.ts` references a 7-day partition expiration on the sync table. The DDL emits no `PARTITION BY` and no `OPTIONS`, so no such expiration exists. `cleanupOldRows` + `maxRows` is the only bound, and it swallows its own failures.
+- `tables.ts` says the sync `timestamp` is assigned server-side. It is wrong: the value comes from `#nextTimestamp()` on the client (seeded from the latest stored row).
 - `bigquery-store.ts` says the sync table's writer options are always `{ timestamp: 'DEFAULT_VALUE' }`. `commitSyncRow` passes none.
 - `bigquery-store.ts`'s `commitBatch` comment lists `finalize` and `batchCommitWriteStream` among the per-table operations. Neither is ever called.
 - `bigquery-state.ts` says `getCursor` may run before `onStart`. In this target it never does.
@@ -670,7 +668,7 @@ Three distinct billing surfaces:
 2. **Two extra single-row WAL appends per batch**, through the same billed path. Negligible in bytes but per *batch*, so a high batch rate means a high request count. Larger batches amortize it — within the memory ceiling described in [the WAL bracket](#the-per-batch-wal-bracket).
 3. **Query jobs** — fork `DELETE`s, recovery `DELETE`s, the sync cleanup `DELETE` (by default every 25 commits, plus once per process start), the startup `SELECT *` on sync, and fork paging (one `SELECT *` of up to `maxRows` sync rows per fork). The orphan probes (`SELECT TRUE AS has_row FROM t LIMIT 1`) reference no columns, so BigQuery normally bills them at zero bytes — that is Google-side billing behaviour the target neither controls nor verifies, so dry-run one for your project rather than assuming.
 
-> **No job the target submits sets `maximumBytesBilled`, and beta.11 exposes no setting for it.** A hard ceiling on the target's own jobs must come from a project- or user-level custom quota.
+> **No job the target submits sets `maximumBytesBilled`, and `1.0.0` exposes no setting for it.** A hard ceiling on the target's own jobs must come from a project- or user-level custom quota.
 
 ### Verification and consistency queries
 
@@ -744,11 +742,11 @@ Every `E22xx` is a `BigQueryTargetError extends PipeError`, carries `name = 'Tar
 | `column '…' has mode X, but declared as Y` | E2208 | Mode mismatch; missing mode normalizes to `NULLABLE` | Set the mode explicitly on both sides |
 | `Table '…' is not registered for fork tracking. Registered tables: …` | E2209 | `store.insert()` on a table absent from `tables[]` | Add it to `tables[]`. Thrown synchronously, before any RPC — usually a typo |
 | `Internal: no schema registered for tracked table '…'` | E2210 | Internal invariant broken | Not user-fixable; report it with the table name |
-| `IN_FLIGHT state has NULL range_low/range_high; cannot recover` | E2211 | Sync row corrupted or hand-edited | Inspect the sync table for that id. Recovery cannot infer the range |
+| `IN_FLIGHT state has invalid range_low/range_high; cannot recover` | E2211 | Sync row corrupted or hand-edited | Inspect the sync table for that id. Recovery cannot infer the range |
 | ``has no rows for id='…', but tracked table `…` still holds data`` | E2212 | Sync rows cleared, or the cursor key or `settings.state.table` changed, while data remains | Either restore the id (`settings: { state: { id: '…' } }`), or truncate the tracked tables listed in the message for a genuine fresh run |
 | `BigQuery rejected N row(s) in AppendRows for … at offset …` | E2213 | Per-row rejection: proto/schema mismatch, NOT NULL violation, value out of range | Compare the live table schema against your declaration. A live `REQUIRED` column missing from `tables[].schema`, a `blockNumberColumn` missing from it, and a `BIGNUMERIC` fed an overflowing integer all land here. The rejected chunk was not written, but earlier chunks of the same table and every table committed in parallel **were** — the next clean start's recovery `DELETE` removes them |
+| `Persisted cursor is invalid; no recovery was performed.` | E2214 | Sync row `current`/`finalized` JSON is malformed or not a valid `BlockCursor` | Inspect and repair (or replace via [Manual rewind](#manual-rewind)) the corrupt row in the sync table before restarting |
 | `A blockchain fork was detected, but the target resolveFork() did not return a new cursor` | E1003 | Reorg deeper than the retained sync history, or reaching below the persisted finalized block (class `ForkCursorMissingError`, `name = 'ForkHandling'`) | Raising `maxRows` prevents a recurrence; it does not resolve the live incident — follow [Manual rewind](#manual-rewind) |
-| `Portal invariant violated: max(canonicalBlocks).number=… is below the persisted cursor` | E1004 | Portal returned a fork range below the stored cursor | Target refuses rather than deleting a partial range. Check the Portal dataset and the pipe `id` |
 | `Not found: Dataset <project>:<dataset>` | — | The dataset does not exist | Create it. The target never does |
 | `Access Denied: … User does not have permission` (403) | — | Missing `dataEditor` on the dataset or `jobUser` on the project | See [Minimum IAM](#minimum-iam) |
 | `PERMISSION_DENIED` on `bigquerystorage.googleapis.com` | — | Storage Write API not enabled, or writer credentials differ from the REST client's | Enable the API; if you passed `client.writer`, check its credentials separately |

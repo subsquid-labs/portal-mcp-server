@@ -482,12 +482,16 @@ Portal returns Bitcoin values as **BTC floats**. Multiply by 100,000,000 for sat
 
 ---
 
+## MCP Tool Availability
+
+Portal MCP server `0.8.7` (checked 2026-12-11 via `https://portal.sqd.dev/mcp/health`; live tool list in `sqd://tools`) supports direct `address` and `txid` filters on `portal_bitcoin_query_transactions` (with early exit on exact matches), plus the `sqd://schema/bitcoin` schema resource. Use the raw Stream API above for full UTXO exports or custom field projections.
+
 ## Pipes SDK
 
 For durable Bitcoin indexers, the Pipes SDK ships a native Bitcoin module:
 
 ```typescript
-import { BitcoinQueryBuilder, bitcoinPortalStream } from '@subsquid/pipes/bitcoin'
+import { bitcoinPortalStream, bitcoinQuery } from '@subsquid/pipes/bitcoin'
 ```
 
 See the **pipes-sdk** skill for the full pattern.

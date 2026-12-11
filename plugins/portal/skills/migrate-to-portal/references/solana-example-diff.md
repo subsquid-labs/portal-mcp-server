@@ -121,7 +121,7 @@ The upstream doc embeds an interactive converter inline at <https://docs.sqd.dev
 
 ## Staying on the v2 gateway
 
-The Solana v2 gateway has served only the last 30 days of data since 2026-06-01 and is scheduled for removal ([announcement](https://docs.sqd.dev/announcements/gateway-deprecations-may-2026)). A gateway API key (`@subsquid/solana-stream@^0.5.0`, `setGateway({ url, apiKey })`) keeps a self-hosted squid running on that window for a short while; it does not bring the history back. Migrate to Portal.
+The Solana v2 gateway has served only the last 30 days of data since 2026-06-01 and **shuts down permanently on January 10, 2027 at 12:00 UTC** along with all remaining v2 gateways ([retirement announcement](https://docs.sqd.dev/announcements/v2-gateway-retirement), [May 2026 deprecation notice](https://docs.sqd.dev/announcements/gateway-deprecations-may-2026)). Migrate to Portal.
 
 ## Reference template
 

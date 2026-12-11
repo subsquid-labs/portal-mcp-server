@@ -80,13 +80,12 @@ Consult this documentation when you need to:
 
 #### 9. Memory Target (internal / testing only)
 - In-memory storage with rollback handling
-- **Not publicly importable**: `createMemoryTarget` exists in the SDK source but is **not** exported from the published package (still true in `1.0.0-beta.11`). There is no `./targets/memory` export and it is not re-exported from the root index, so application code cannot import it. (The beta CLI no longer offers a `memory` sink option at all.)
-- **Use when**: SDK-internal tests only — for a lightweight external option, use a custom target instead
+- **Not publicly importable**: `createMemoryTarget` exists in the SDK source but is **not** exported from `@subsquid/pipes@1.0.0`. There is no `./targets/memory` export and it is not re-exported from the root index, so application code cannot import it. (The CLI does not offer a `memory` sink option.)
+- **Use when**: SDK-internal tests only — for a lightweight external option, use `createTarget` instead
 
 #### 10. RPC Latency Monitoring
 - Compare Portal vs RPC block-arrival latency by feeding a latency watcher into a stream's `outputs`
-- **API**: `evmRpcLatencyWatcher({ rpcUrl: string[] })` (from `@subsquid/pipes/evm`) and `bitcoinRpcLatencyWatcher({ rpcUrl, intervalMs? })` (from `@subsquid/pipes/bitcoin`), plus a Solana watcher — all wrap the generic `rpcLatencyWatcher({ watcher, resolveTimeoutMs? })`. Each batch emits `LatencySample[]`; a sample has the block `number` and `timestamp`, `portal.receivedAt`, and one `RpcObservation` per RPC in `rpc` with `url`, `receivedAt`, the block `hash` (absent on Solana) and a signed `portalDelayMs` (negative means Portal delivered the head first).
-- **Unresolved observations**: `portalDelayMs` is absent when `unresolved` is set. `rpc-behind` means Portal is ahead by at least `resolveTimeoutMs`; `rpc-missing` carries no latency. Count both separately instead of treating the delay as zero.
+- **API**: `evmRpcLatencyWatcher({ rpcUrl: string[], resolveTimeoutMs? })` (from `@subsquid/pipes/evm`) and `bitcoinRpcLatencyWatcher({ rpcUrl, intervalMs?, resolveTimeoutMs? })` (from `@subsquid/pipes/bitcoin`), plus a Solana watcher — all wrap `rpcLatencyWatcher({ watcher, resolveTimeoutMs? })`. The transformer emits **`LatencySample[]`** per batch; each sample has `{ number, timestamp, portal: { receivedAt }, rpc: RpcObservation[] }`. On each `RpcObservation`, `portalDelayMs` is signed (`portal.receivedAt - rpc.receivedAt`, so **negative means Portal delivered first**), and endpoints that did not observe the block carry `unresolved: 'rpc-behind' | 'rpc-missing'` instead of `portalDelayMs`.
 - **Use when**: Monitoring infrastructure, measuring Portal head lag against your own RPC providers
 
 ```typescript
@@ -102,12 +101,12 @@ const stream = evmPortalStream({
 
 for await (const { data } of stream) {
   for (const sample of data) {
-    console.table(sample.rpc) // [{ url, receivedAt, hash, portalDelayMs, unresolved }]
+    console.table(sample.rpc) // [{ url, hash, receivedAt, portalDelayMs, unresolved }]
   }
 }
 ```
 
-Bitcoin uses the same shape with `bitcoinRpcLatencyWatcher` (polls Bitcoin Core JSON-RPC, no WebSocket) from `@subsquid/pipes/bitcoin`.
+Bitcoin uses the same `LatencySample[]` shape with `bitcoinRpcLatencyWatcher` (polls Bitcoin Core JSON-RPC, no WebSocket) from `@subsquid/pipes/bitcoin`.
 
 ## Critical Error Patterns
 
@@ -180,8 +179,8 @@ docker exec clickhouse clickhouse-client \
 **Prevention**: Always verify start block in logs:
 ```bash
 tail -f indexer.log | head -1
-# Expected: "Start indexing from [your-block]"
-# Wrong: "Resuming from [different-block]"
+# Expected: "Start indexing from block [your-block]"
+# Wrong: "Resuming indexing from block [different-block]"
 ```
 
 ### 4. ClickHouse Format Error
@@ -250,7 +249,7 @@ cd <project-folder>
 npm run dev
 ```
 
-The indexer reads the sync table and resumes from the last committed block. Verify the "Resuming from X" log line shows the expected block.
+The indexer reads the sync table and resumes from the last committed block. Verify the `"Resuming indexing from block X"` log line shows the expected block.
 
 **If you want a clean restart instead**:
 ```bash
@@ -261,7 +260,7 @@ npm run dev
 
 Inspect `SELECT id, current, finalized FROM pipes.sync` first and substitute the exact pipe id. Do not drop the shared `sync` table unless the database is proven to belong only to this pipe.
 
-**Note**: On first-ever start, the sync table does not exist yet. The SDK logs an error (`Unknown table expression identifier 'pipes.sync'`) and then creates it. This is harmless — do not treat it as a failure.
+**Note**: On first-ever start, the sync table does not exist yet. ClickHouse logs `Unknown table 'pipes.sync'` in its server log while the SDK catches it cleanly and creates the table. This is harmless — do not treat it as a failure.
 
 ## Performance Optimization
 
@@ -483,22 +482,18 @@ CREATE VIEW weth_events AS
 
 **Symptoms**: All timestamps in ClickHouse display as `1970-01-28` or similar early dates, even though the indexer is processing recent blocks.
 
-**Cause**: The JS value's precision doesn't match the ClickHouse column's. The divisor depends on the **column type**, not a blanket rule:
-- `DateTime` (no precision arg) stores **seconds** → feed `Math.floor(getTime()/1000)`. Passing raw ms (`getTime()`) lands in 1970.
-- `DateTime(3)` / `DateTime64(3)` stores **milliseconds** (ClickHouse parses `DateTime(3)` as `DateTime64(3)`) → feed `getTime()` undivided. Passing seconds here **also** lands in 1970 (e.g. `1782669669` → `1970-01-21`).
+**Cause**: The JS value's format does not match the ClickHouse column type and server version. Check the column type first with `DESCRIBE TABLE`:
+- `DateTime` (the CLI `1.0.0` default across `erc20Transfers`, `uniswapV3Swaps`, and `custom` with `eventMetadata`) stores **Unix seconds** → pass `Math.floor(d.timestamp.getTime() / 1000)`. Passing raw milliseconds lands in 1970.
+- `DateTime64(3, 'UTC')` (e.g. Hyperliquid or older pre-1.0 `DateTime(3)` scaffolds) → pass ISO strings (`d.timestamp.toISOString()`) with `date_time_input_format: 'best_effort'`, because ClickHouse `26.8+` interprets numeric JSON values sent to `DateTime64` as seconds rather than milliseconds.
 
-Because **both** mismatches produce ~1970 dates, "1970" alone doesn't tell you which direction is wrong — check the column type first with `DESCRIBE TABLE`.
-
-**Solution**: Match the JS value to the column precision:
+**Solution**: Match the JS value to the column type:
 ```typescript
-// Column: DateTime  (seconds)
+// Column: DateTime (CLI 1.0.0 default — Unix seconds)
 timestamp: Math.floor(d.timestamp.getTime() / 1000),
 
-// Column: DateTime(3) / DateTime64(3)  (milliseconds) — the CLI default scaffold
-timestamp: d.timestamp.getTime(),  // do NOT divide
+// Column: DateTime64(3, 'UTC') — safe across all ClickHouse versions (with date_time_input_format: 'best_effort')
+timestamp: d.timestamp.toISOString(),
 ```
-
-**Note**: CLI-generated tables use `timestamp DateTime(3)` and the generated erc20/uniswap transformers emit `getTime()` (ms, undivided) — so blanket-dividing by 1000 breaks the default scaffold. The `enrichEvents` helper (used only by the `custom` templates) emits **seconds**, matching a plain `DateTime` column.
 
 **Recovery**: If you've already inserted bad timestamps:
 ```bash
@@ -506,7 +501,7 @@ timestamp: d.timestamp.getTime(),  // do NOT divide
 docker exec <container> clickhouse-client \
   --query "ALTER TABLE <db>.sync DELETE WHERE id = '<confirmed-pipe-id>' SETTINGS mutations_sync=1; DROP TABLE IF EXISTS <db>.<table>"
 # If using factory pattern, also delete the SQLite file
-rm <project>/*.sqlite
+rm <project>/data/*.sqlite
 # Restart
 npm run dev
 ```
@@ -515,9 +510,9 @@ npm run dev
 
 **Symptoms**: Indexer crashes immediately with `TypeError: Cannot read properties of undefined (reading 'topic')` at `evmEventDecoder`.
 
-**Cause**: The contract is behind a proxy (EIP-1967, TransparentUpgradeableProxy, etc.). Both the CLI and `evm-typegen` fetch the proxy ABI, which only contains the `Upgraded` event. The generated `index.ts` references events (e.g., `Supply`, `Borrow`) that don't exist in the proxy ABI.
+**Cause**: The contract is behind a proxy (EIP-1967, TransparentUpgradeableProxy, etc.). CLI `1.0.0` resolves standard proxy implementation ABIs into `abi/<address>.json` automatically, but manual `evm-typegen` runs and unverified/non-standard proxies still fetch only the proxy ABI (`Upgraded`), leaving events like `Supply` or `Borrow` undefined.
 
-**Detection**: After CLI generation, inspect the contract file:
+**Detection**: After scaffolding or regenerating, inspect the contract file:
 ```bash
 grep "export const events" src/contracts/*.ts
 # Proxy: only "Upgraded" event
@@ -540,23 +535,24 @@ grep "export const events" src/contracts/*.ts
 
 **Symptoms**: Factory-pattern indexer starts successfully, syncs blocks, but produces zero rows in the database for an extended period.
 
-**Cause**: The factory pattern only discovers child contracts from the `range.from` block forward. If the factory hasn't deployed any new child contracts in the blocks being synced, there's nothing to track yet.
+**Cause**: The factory pattern only discovers child contracts from the `range.from` block forward. If the factory hasn't deployed any new child contracts in the blocks being synced, there's nothing to track yet. (Never start a factory from `'latest'` — SDK `1.0.0` logs a warning because earlier child contracts will not be decoded.)
 
 **This is expected behavior, not a bug.**
 
 **When to worry vs. when to wait**:
 - If the factory is active (deploying new contracts regularly): wait 60-90 seconds
 - If the factory is inactive (no new deployments in your block range): you'll never get data until the indexer reaches a block where the factory creates a new child
-- If you need ALL historical child contracts: set `range.from` to the factory's deployment block
+- If you need ALL historical child contracts: set `range.from` to the factory's deployment block (e.g. `12_369_621` for Ethereum Uniswap V3)
+- If startup throws `E0006`, the factory SQLite store is missing blocks up to the target's saved cursor — restore the SQLite file on persistent storage (`./data/` in CLI 1.0.0) or reset both target and factory store together
 
 **Verification**:
 ```bash
 # Check if the factory SQLite database is being populated
-ls -la <project>/*.sqlite
+ls -la <project>/data/*.sqlite
 # Size > 0 means child contracts are being discovered
 
 # Check how many child contracts have been found
-sqlite3 <project>/*.sqlite "SELECT COUNT(*) FROM factory_contracts" 2>/dev/null || echo "No contracts yet"
+sqlite3 <project>/data/*.sqlite "SELECT COUNT(*) FROM factory_contracts" 2>/dev/null || echo "No contracts yet"
 ```
 
 ## Pattern Selection Guide
@@ -614,7 +610,7 @@ sqlite3 <project>/*.sqlite "SELECT COUNT(*) FROM factory_contracts" 2>/dev/null 
 - PostgreSQL (use drizzleTarget)
 
 ### Memory Target
-**Not publicly importable; still true in 1.0.0-beta.11** (SDK-internal / testing only; see pattern #9). For a lightweight external store, use a custom target. Characteristics of the internal target:
+**Not publicly importable in `1.0.0`** (SDK-internal / testing only; see pattern #9). For a lightweight external store, use `createTarget`. Characteristics of the internal target:
 
 **Use when**:
 - SDK-internal testing
@@ -776,6 +772,6 @@ format: "JSONEachRow"
 
 ## Related Documentation
 
-- RESEARCH_CHECKLIST.md - Protocol research workflow
-- ENVIRONMENT_SETUP.md - Development prerequisites
-- DEPLOYMENT_OPTIONS.md - Production deployment strategies
+- [RESEARCH_CHECKLIST.md](RESEARCH_CHECKLIST.md) - Protocol research workflow
+- [ENVIRONMENT_SETUP.md](ENVIRONMENT_SETUP.md) - Development prerequisites
+- [DEPLOYMENT.md](DEPLOYMENT.md) - Production deployment strategies
