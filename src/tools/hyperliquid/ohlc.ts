@@ -46,6 +46,7 @@ export type HyperliquidFill = Record<string, unknown> & {
   fillIndex?: number | string
   px?: number | string
   sz?: number | string
+  crossed?: boolean
 }
 
 type CandleAccumulator = {
@@ -58,6 +59,7 @@ type CandleAccumulator = {
   volume: ExactDecimal
   base_volume: ExactDecimal
   fill_count: number
+  trade_count: number
   notional_sum: ExactDecimal
 }
 
@@ -164,11 +166,23 @@ function getOrCreateBucket(buckets: Map<number, CandleAccumulator>, bucketTimest
       volume: EXACT_DECIMAL_ZERO,
       base_volume: EXACT_DECIMAL_ZERO,
       fill_count: 0,
+      trade_count: 0,
       notional_sum: EXACT_DECIMAL_ZERO,
     }
     buckets.set(bucketTimestamp, bucket)
   }
   return bucket
+}
+
+function resolveOhlcIntervalForSeconds(durationSeconds: number, requestedInterval: OhlcIntervalInput): OhlcInterval {
+  if (requestedInterval !== 'auto') return requestedInterval
+
+  if (durationSeconds <= 3600) return '5m'
+  if (durationSeconds <= 21600) return '15m'
+  if (durationSeconds <= 43200) return '30m'
+  if (durationSeconds <= 86400) return '1h'
+  if (durationSeconds <= 604800) return '6h'
+  return '1d'
 }
 
 function resolveOhlcInterval(duration: string, requestedInterval: OhlcIntervalInput): OhlcInterval {
@@ -177,13 +191,7 @@ function resolveOhlcInterval(duration: string, requestedInterval: OhlcIntervalIn
   const presetInterval = AUTO_INTERVAL_BY_DURATION[duration as OhlcDuration]
   if (presetInterval) return presetInterval
 
-  const durationSeconds = parseTimeframeToSeconds(duration)
-  if (durationSeconds <= 3600) return '5m'
-  if (durationSeconds <= 21600) return '15m'
-  if (durationSeconds <= 43200) return '30m'
-  if (durationSeconds <= 86400) return '1h'
-  if (durationSeconds <= 604800) return '6h'
-  return '1d'
+  return resolveOhlcIntervalForSeconds(parseTimeframeToSeconds(duration), requestedInterval)
 }
 
 export function registerHyperliquidOhlcTool(server: McpServer) {
@@ -262,9 +270,8 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
         throw new Error('coin is required unless you are continuing with cursor')
       }
 
-      const resolvedInterval = resolveOhlcInterval(duration, interval as OhlcIntervalInput)
-
-      const intervalSeconds = parseTimeframeToSeconds(resolvedInterval)
+      let resolvedInterval = resolveOhlcInterval(duration, interval as OhlcIntervalInput)
+      let intervalSeconds = parseTimeframeToSeconds(resolvedInterval)
       let durationSeconds = parseTimeframeToSeconds(duration)
       let expectedBuckets = Math.max(1, Math.ceil(durationSeconds / intervalSeconds))
       const exactTimestampWindowRequested = from_timestamp !== undefined || to_timestamp !== undefined
@@ -304,6 +311,7 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
         fillIndex: true,
         px: true,
         sz: true,
+        crossed: true,
       }
 
       const accumulateRange = async (
@@ -371,10 +379,13 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
                 bucket.close = price
                 bucket.close_order = order
               }
-              bucket.volume = addExactDecimals(bucket.volume, notional)
-              bucket.base_volume = addExactDecimals(bucket.base_volume, size)
               bucket.fill_count += 1
-              bucket.notional_sum = addExactDecimals(bucket.notional_sum, notional)
+              if (user || fill.crossed === true) {
+                bucket.volume = addExactDecimals(bucket.volume, notional)
+                bucket.base_volume = addExactDecimals(bucket.base_volume, size)
+                bucket.trade_count += 1
+                bucket.notional_sum = addExactDecimals(bucket.notional_sum, notional)
+              }
             }
           },
         })
@@ -384,17 +395,17 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
       }
 
       if (paginationCursor) {
-        seriesStartTimestamp = paginationCursor.window_start_timestamp
-        seriesEndExclusive = paginationCursor.window_end_exclusive
-        requestedWindowStartTimestamp = seriesStartTimestamp
-        requestedWindowEndExclusive = seriesEndExclusive
-        durationSeconds = Math.max(1, seriesEndExclusive - seriesStartTimestamp)
-        expectedBuckets = Math.max(1, Math.ceil(durationSeconds / intervalSeconds))
+        requestedWindowStartTimestamp = paginationCursor.window_start_timestamp
+        requestedWindowEndExclusive = paginationCursor.window_end_exclusive
+        seriesStartTimestamp = Math.floor(requestedWindowStartTimestamp / intervalSeconds) * intervalSeconds
+        seriesEndExclusive = Math.ceil(requestedWindowEndExclusive / intervalSeconds) * intervalSeconds
+        durationSeconds = Math.max(1, requestedWindowEndExclusive - requestedWindowStartTimestamp)
+        expectedBuckets = Math.max(1, Math.ceil((seriesEndExclusive - seriesStartTimestamp) / intervalSeconds))
         seriesAnchor = 'requested_timestamp_window'
         resolvedWindow = await resolveTimeframeOrBlocks({
           dataset,
-          from_timestamp: seriesStartTimestamp,
-          to_timestamp: Math.max(0, seriesEndExclusive - 1),
+          from_timestamp: requestedWindowStartTimestamp,
+          to_timestamp: Math.max(0, requestedWindowEndExclusive - 1),
         })
 
         const estimatedBlocksPerSecond = 1 / estimateBlockTime(dataset, 'hyperliquidFills')
@@ -406,7 +417,7 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
         endBlock = validated.validatedToBlock
         head = validated.head
         scannedFromBlock = rangeFrom
-        indexedEvidenceEndExclusive = seriesEndExclusive
+        indexedEvidenceEndExclusive = requestedWindowEndExclusive
         initialScanCoversSeriesStart = true
 
         await accumulateRange(rangeFrom, endBlock, {
@@ -448,6 +459,10 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           requestedWindowStartTimestamp = resolvedWindow.from_lookup?.timestamp ?? 0
           requestedWindowEndExclusive = (resolvedWindow.to_lookup?.timestamp ?? 0) + 1
           durationSeconds = Math.max(1, requestedWindowEndExclusive - requestedWindowStartTimestamp)
+          if (interval === 'auto') {
+            resolvedInterval = resolveOhlcIntervalForSeconds(durationSeconds, 'auto')
+            intervalSeconds = parseTimeframeToSeconds(resolvedInterval)
+          }
           seriesAnchor = 'requested_timestamp_window'
         } else if (indexedHeadTimestamp !== undefined) {
           requestedWindowEndExclusive = indexedHeadTimestamp + 1
@@ -554,12 +569,14 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           vwap: vwap.value,
           vwap_rounded: vwap.rounded,
           fill_count: bucket?.fill_count ?? 0,
+          trade_count: bucket?.trade_count ?? 0,
           has_fills: (bucket?.fill_count ?? 0) > 0,
         }
       })
 
       const filledBuckets = ohlc.filter((bucket) => bucket.fill_count > 0).length
       const totalWindowFills = ohlc.reduce((sum, bucket) => sum + bucket.fill_count, 0)
+      const totalWindowTrades = ohlc.reduce((sum, bucket) => sum + bucket.trade_count, 0)
       const totalWindowVolume = alignedBuckets.reduce(
         (sum, { bucket }) => addExactDecimals(sum, bucket?.volume ?? EXACT_DECIMAL_ZERO),
         EXACT_DECIMAL_ZERO,
@@ -586,20 +603,23 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           : {}),
         ...(latestTimestamp > 0 ? { lastObservedTimestamp: latestTimestamp } : {}),
       })
+      const continuationEndExclusive = seriesStartTimestamp
       const continuationSpanSeconds = Math.max(intervalSeconds, seriesEndExclusive - seriesStartTimestamp)
       const nextCursor =
-        seriesStartTimestamp > 0
+        continuationEndExclusive > 0
           ? encodeCursor({
               tool: 'portal_hyperliquid_get_ohlc',
               dataset,
               request: {
                 coin,
-                interval,
+                interval: resolvedInterval,
                 duration: `${continuationSpanSeconds}s`,
                 ...(user ? { user: user.toLowerCase() } : {}),
               },
-              window_start_timestamp: Math.max(0, seriesStartTimestamp - continuationSpanSeconds),
-              window_end_exclusive: seriesStartTimestamp,
+              window_start_timestamp:
+                Math.floor(Math.max(0, continuationEndExclusive - continuationSpanSeconds) / intervalSeconds) *
+                intervalSeconds,
+              window_end_exclusive: continuationEndExclusive,
             })
           : undefined
 
@@ -615,8 +635,10 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
         filled_buckets: filledBuckets,
         empty_buckets: ohlc.length - filledBuckets,
         total_fills: totalWindowFills,
+        total_trades: totalWindowTrades,
         total_volume: formatExactDecimal(totalWindowVolume),
         total_base_volume: formatExactDecimal(totalWindowBaseVolume),
+        volume_basis: user ? 'account_fill_notional' : 'single_sided_taker',
         from_block: scannedFromBlock,
         to_block: endBlock,
         ...(latestTimestamp > 0
@@ -662,9 +684,25 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           )}`
         : describeTimeWindowInput(duration)
       const notices = getTimestampWindowNotices(resolvedWindow)
+      notices.push(
+        user
+          ? "Candle volume and base_volume sum this trader's own fills (maker and taker)."
+          : 'Candle volume and base_volume are deduplicated single-sided taker volume (crossed=true); fill_count counts all matched fill rows (maker and taker).',
+      )
+      if (requestedWindowStartTimestamp > seriesStartTimestamp) {
+        notices.push(
+          'The first candle covers only the portion of its interval starting at requested_window_start_timestamp. Pass an interval-aligned from_timestamp to include earlier fills in that candle; _pagination.next_cursor continues with earlier full intervals before window_start_timestamp.',
+        )
+      }
       if (!finalBucketComplete) {
         notices.push(
           'The final candle is still open or covers only part of the requested interval. Do not treat it as a closed candle.',
+        )
+      }
+      const fillOnlyBuckets = ohlc.filter((row) => row.fill_count > 0 && row.trade_count === 0).length
+      if (fillOnlyBuckets > 0) {
+        notices.push(
+          `${fillOnlyBuckets} bucket${fillOnlyBuckets === 1 ? '' : 's'} contain non-taker fills only, so OHLC prices are populated while single-sided taker volume and trade_count are 0.`,
         )
       }
       if (nextCursor) notices.push('Older candles are available via _pagination.next_cursor.')
@@ -780,7 +818,7 @@ export function registerHyperliquidOhlcTool(server: McpServer) {
           gap_diagnostics: gapDiagnostics,
           ohlc,
         },
-        `Built ${resolvedInterval} ${untrustedLabel(coin)} Hyperliquid candles over ${durationLabel}. ${filledBuckets}/${ohlc.length} buckets contain trades.`,
+        `Built ${resolvedInterval} ${untrustedLabel(coin)} Hyperliquid candles over ${durationLabel}. ${filledBuckets}/${ohlc.length} buckets contain fills.`,
         {
           toolName: 'portal_hyperliquid_get_ohlc',
           ...(notices.length > 0 ? { notices } : {}),

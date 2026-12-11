@@ -40,7 +40,12 @@ import {
   buildQueryCoverage,
   buildQueryFreshness,
 } from '../../helpers/result-metadata.js'
-import { type TimestampInput, getTimestampWindowNotices, resolveTimeframeOrBlocks } from '../../helpers/timeframe.js'
+import {
+  type ResolvedBlockWindow,
+  type TimestampInput,
+  getTimestampWindowNotices,
+  resolveTimeframeOrBlocks,
+} from '../../helpers/timeframe.js'
 import { buildExecutionMetadata, buildToolDescription } from '../../helpers/tool-ux.js'
 import { buildMetricCard, buildPortalUi, buildTimelinePanel } from '../../helpers/ui-metadata.js'
 import { quoteUntrusted } from '../../helpers/untrusted-text.js'
@@ -66,7 +71,16 @@ export function registerGetErc20TransfersTool(server: McpServer) {
     to_addresses?: string[]
     scan_order?: 'earliest' | 'latest'
     include_token_info: boolean
+    from_lookup?: ResolvedBlockWindow['from_lookup']
+    to_lookup?: ResolvedBlockWindow['to_lookup']
+    estimated_timeframe?: ResolvedBlockWindow['estimated_timeframe']
   }
+
+  const isValidErc20TransferLog = (log: { topics?: unknown; data?: unknown }): boolean =>
+    Array.isArray(log.topics) &&
+    log.topics.length === 3 &&
+    typeof log.data === 'string' &&
+    /^0x[0-9a-fA-F]{64}$/.test(log.data)
 
   type Erc20Cursor = {
     tool: 'portal_evm_query_token_transfers'
@@ -84,7 +98,11 @@ export function registerGetErc20TransfersTool(server: McpServer) {
     transaction_hash?: string
   }
 
-  const buildTransferPresentation = (items: Erc20TransferItem[], nextCursor?: string) => {
+  const buildTransferPresentation = (
+    items: Erc20TransferItem[],
+    nextCursor?: string,
+    scanOrder: 'earliest' | 'latest' = 'latest',
+  ) => {
     return {
       response: { page_summary: { visible_transfers: items.length }, items },
       ui: buildPortalUi({
@@ -121,7 +139,13 @@ export function registerGetErc20TransfersTool(server: McpServer) {
         ],
         follow_up_actions: [
           ...(nextCursor
-            ? [{ label: 'Load older transfers', intent: 'continue' as const, target: '_pagination.next_cursor' }]
+            ? [
+                {
+                  label: scanOrder === 'earliest' ? 'Load newer transfers' : 'Load older transfers',
+                  intent: 'continue' as const,
+                  target: '_pagination.next_cursor',
+                },
+              ]
             : []),
           { label: 'Show raw rows', intent: 'show_raw', target: 'items' },
         ],
@@ -200,8 +224,8 @@ export function registerGetErc20TransfersTool(server: McpServer) {
           toBlock: chunkBounds.toBlock,
         })
         matchedLogs += chunk.reduce<number>((sum, block: unknown) => {
-          const logs = (block as { logs?: unknown[] })?.logs
-          return sum + (Array.isArray(logs) ? logs.length : 0)
+          const logs = (block as { logs?: Array<{ topics?: unknown; data?: unknown }> })?.logs
+          return sum + (Array.isArray(logs) ? logs.filter(isValidErc20TransferLog).length : 0)
         }, 0)
         return chunk
       },
@@ -441,6 +465,11 @@ export function registerGetErc20TransfersTool(server: McpServer) {
                 : paginationCursor.request.timeframe
                   ? 'timeframe'
                   : 'block_range',
+            ...(paginationCursor.request.from_lookup ? { from_lookup: paginationCursor.request.from_lookup } : {}),
+            ...(paginationCursor.request.to_lookup ? { to_lookup: paginationCursor.request.to_lookup } : {}),
+            ...(paginationCursor.request.estimated_timeframe
+              ? { estimated_timeframe: paginationCursor.request.estimated_timeframe }
+              : {}),
           }
         : await resolveTimeframeOrBlocks({
             dataset,
@@ -498,6 +527,10 @@ export function registerGetErc20TransfersTool(server: McpServer) {
         ? undefined
         : await portalFetchRecentRecordsWithScan(portalUrl, query, {
             itemKeys: ['logs'],
+            countItems: (record) => {
+              const logs = (record as { logs?: Array<{ topics?: unknown; data?: unknown }> })?.logs
+              return Array.isArray(logs) ? logs.filter(isValidErc20TransferLog).length : 0
+            },
             limit: fetchLimit,
             chunkSize: hasAddressFilters ? 500 : 100,
           })
@@ -542,7 +575,7 @@ export function registerGetErc20TransfersTool(server: McpServer) {
               data: string
             }>
           }
-          return (b.logs || []).map((log) => {
+          return (b.logs || []).filter(isValidErc20TransferLog).map((log) => {
             const tokenAddress = log.address
             const tokenInfo = tokenMetadataByAddress.get(tokenAddress.toLowerCase())
             const decimals = tokenInfo?.decimals
@@ -608,6 +641,11 @@ export function registerGetErc20TransfersTool(server: McpServer) {
                 ...(to_addresses ? { to_addresses } : {}),
                 scan_order,
                 include_token_info,
+                ...(resolvedBlocks.from_lookup ? { from_lookup: resolvedBlocks.from_lookup } : {}),
+                ...(resolvedBlocks.to_lookup ? { to_lookup: resolvedBlocks.to_lookup } : {}),
+                ...(resolvedBlocks.estimated_timeframe
+                  ? { estimated_timeframe: resolvedBlocks.estimated_timeframe }
+                  : {}),
               },
               window_from_block: resolvedFromBlock,
               window_to_block: endBlock,
@@ -674,7 +712,7 @@ export function registerGetErc20TransfersTool(server: McpServer) {
         windowComplete: scanResult ? !scanResult.hasUnscannedBlocks : (recentScan?.exhausted ?? true),
       })
 
-      const presentation = buildTransferPresentation(enrichedTransfers as Erc20TransferItem[], nextCursor)
+      const presentation = buildTransferPresentation(enrichedTransfers as Erc20TransferItem[], nextCursor, scan_order)
 
       return formatResult(
         presentation.response,

@@ -476,6 +476,8 @@ function compactWalletTransactionItem(tx: WalletTransactionItem) {
     transactionIndex: getTransactionIndex(tx),
     ...(timestamp !== undefined ? { timestamp, timestamp_human: formatTimestamp(timestamp) } : {}),
     ...(tx['value'] !== undefined ? { value: tx['value'] } : {}),
+    ...(tx['value_eth'] !== undefined ? { value_eth: tx['value_eth'] } : {}),
+    ...(tx['value_wei'] !== undefined ? { value_wei: tx['value_wei'] } : {}),
     ...(tx['nonce'] !== undefined ? { nonce: tx['nonce'] } : {}),
     ...(tx['status'] !== undefined ? { status: tx['status'] } : {}),
   }
@@ -879,11 +881,63 @@ function buildFlowCounterpartyRows(
     .slice(0, limit)
 }
 
+export function resolveEvmNativeSymbol(dataset?: string): string {
+  const lower = (dataset ?? '').toLowerCase()
+  if (!lower) return 'ETH'
+  if (lower.startsWith('polygon-zkevm')) return 'ETH'
+  if (lower.startsWith('polygon-')) return 'POL'
+  if (lower.startsWith('binance-') || lower.startsWith('bsc-') || lower.startsWith('opbnb-')) return 'BNB'
+  if (lower.startsWith('avalanche-')) return 'AVAX'
+  if (lower.startsWith('gnosis-')) return 'xDAI'
+  if (lower.startsWith('mantle-')) return 'MNT'
+  if (lower.startsWith('hyperevm-') || lower.startsWith('hyperliquid-evm')) return 'HYPE'
+  if (lower.startsWith('fantom-')) return 'FTM'
+  if (lower.startsWith('sonic-')) return 'S'
+  if (lower.startsWith('celo-')) return 'CELO'
+  if (lower.startsWith('moonbeam-')) return 'GLMR'
+  if (lower.startsWith('moonriver-')) return 'MOVR'
+  if (lower.startsWith('monad-')) return 'MON'
+  if (lower.startsWith('cronos-')) return 'CRO'
+  if (lower.startsWith('metis-')) return 'METIS'
+  if (lower.startsWith('berachain-')) return 'BERA'
+  if (lower.startsWith('sei-')) return 'SEI'
+  if (lower.startsWith('flare-')) return 'FLR'
+  if (lower.startsWith('rootstock-')) return 'RBTC'
+  if (lower.startsWith('ronin-')) return 'RON'
+  if (lower.startsWith('kaia-') || lower.startsWith('klaytn-')) return 'KAIA'
+  if (lower.startsWith('plume-')) return 'PLUME'
+  if (
+    lower.startsWith('ethereum-') ||
+    lower.startsWith('base-') ||
+    lower.startsWith('arbitrum-') ||
+    lower.startsWith('optimism-') ||
+    lower.startsWith('zksync-') ||
+    lower.startsWith('linea-') ||
+    lower.startsWith('scroll-') ||
+    lower.startsWith('blast-') ||
+    lower.startsWith('mode-') ||
+    lower.startsWith('zora-') ||
+    lower.startsWith('unichain-') ||
+    lower.startsWith('ink-') ||
+    lower.startsWith('soneium-') ||
+    lower.startsWith('worldchain-') ||
+    lower.startsWith('taiko-') ||
+    lower.startsWith('abstract-') ||
+    lower.startsWith('megaeth-') ||
+    lower.startsWith('katana-')
+  ) {
+    return 'ETH'
+  }
+  return 'native'
+}
+
 function buildEvmFundFlow(params: {
+  dataset?: string
   walletAddress: string
   transactions: WalletTransactionItem[]
   tokenTransfers: WalletLogItem[]
 }) {
+  const nativeSymbol = resolveEvmNativeSymbol(params.dataset)
   const wallet = params.walletAddress.toLowerCase()
   let nativeReceivedEth = EXACT_DECIMAL_ZERO
   let nativeSentEth = EXACT_DECIMAL_ZERO
@@ -891,6 +945,7 @@ function buildEvmFundFlow(params: {
   let nativeOutboundCount = 0
   let inboundEvents = 0
   let outboundEvents = 0
+  let selfTransferCount = 0
   const counterparties = new Map<
     string,
     {
@@ -908,7 +963,7 @@ function buildEvmFundFlow(params: {
     {
       assetId: string
       symbol?: string
-      decimals: number
+      decimals?: number
       inbound: bigint
       outbound: bigint
       inboundCount: number
@@ -918,10 +973,16 @@ function buildEvmFundFlow(params: {
   const movements: WalletFlowMovement[] = []
 
   for (const tx of params.transactions) {
+    if (tx.status === 0 || tx.status === '0x0' || tx.status === 'failed') continue
     const sender = typeof tx.from === 'string' ? tx.from.toLowerCase() : undefined
     const recipient = typeof tx.to === 'string' ? tx.to.toLowerCase() : undefined
     const valueEth = parseExactDecimal(tx.value_eth)
     if (!valueEth || valueEth.coefficient <= 0n) continue
+
+    if (sender === wallet && recipient === wallet) {
+      selfTransferCount += 1
+      continue
+    }
 
     const direction = sender === wallet ? 'out' : recipient === wallet ? 'in' : undefined
     if (!direction) continue
@@ -939,8 +1000,8 @@ function buildEvmFundFlow(params: {
     movements.push({
       direction,
       asset_type: 'native',
-      asset: 'ETH',
-      amount: `${formatExactDecimal(valueEth)} ETH`,
+      asset: nativeSymbol,
+      amount: `${formatExactDecimal(valueEth)} ${nativeSymbol}`,
       amount_decimal: formatExactDecimal(valueEth),
       counterparty,
       tx_hash: typeof tx.hash === 'string' ? tx.hash : typeof tx.tx_hash === 'string' ? tx.tx_hash : undefined,
@@ -954,6 +1015,10 @@ function buildEvmFundFlow(params: {
   for (const transfer of params.tokenTransfers) {
     const sender = typeof transfer.from === 'string' ? transfer.from.toLowerCase() : undefined
     const recipient = typeof transfer.to === 'string' ? transfer.to.toLowerCase() : undefined
+    if (sender === wallet && recipient === wallet) {
+      selfTransferCount += 1
+      continue
+    }
     const direction =
       transfer.direction === 'out' || sender === wallet
         ? 'out'
@@ -965,7 +1030,7 @@ function buildEvmFundFlow(params: {
     const tokenAddress =
       typeof transfer.token_address === 'string' ? transfer.token_address.toLowerCase() : 'unknown-token'
     const symbol = typeof transfer.token_symbol === 'string' ? transfer.token_symbol : undefined
-    const decimals = typeof transfer.token_decimals === 'number' ? transfer.token_decimals : 18
+    const decimals = typeof transfer.token_decimals === 'number' ? transfer.token_decimals : undefined
     const amountRaw = parseBigIntAmount(transfer.value_decimal)
     const asset = tokenAssets.get(tokenAddress) ?? {
       assetId: tokenAddress,
@@ -993,10 +1058,13 @@ function buildEvmFundFlow(params: {
       direction,
       asset_type: 'token',
       asset: symbol ?? tokenAddress,
-      amount: formatDecimalAmount(amountRaw, decimals, symbol),
-      amount_decimal: formatDecimalAmountExact(amountRaw, decimals),
+      amount:
+        decimals !== undefined
+          ? formatDecimalAmount(amountRaw, decimals, symbol)
+          : `${amountRaw.toString()} (raw units, decimals unknown)`,
+      amount_decimal: decimals !== undefined ? formatDecimalAmountExact(amountRaw, decimals) : amountRaw.toString(),
       amount_raw: amountRaw.toString(),
-      amount_decimals: decimals,
+      ...(decimals !== undefined ? { amount_decimals: decimals } : {}),
       counterparty,
       tx_hash: typeof transfer.transaction_hash === 'string' ? transfer.transaction_hash : undefined,
       block_number: getBlockNumber(transfer),
@@ -1011,13 +1079,13 @@ function buildEvmFundFlow(params: {
       ? [
           {
             asset_type: 'native',
-            asset: 'ETH',
-            symbol: 'ETH',
+            asset: nativeSymbol,
+            symbol: nativeSymbol,
             inbound_count: nativeInboundCount,
             outbound_count: nativeOutboundCount,
-            inbound_amount: `${formatExactDecimal(nativeReceivedEth)} ETH`,
-            outbound_amount: `${formatExactDecimal(nativeSentEth)} ETH`,
-            net_amount: `${formatExactDecimal(addExactDecimals(nativeReceivedEth, { coefficient: -nativeSentEth.coefficient, scale: nativeSentEth.scale }))} ETH`,
+            inbound_amount: `${formatExactDecimal(nativeReceivedEth)} ${nativeSymbol}`,
+            outbound_amount: `${formatExactDecimal(nativeSentEth)} ${nativeSymbol}`,
+            net_amount: `${formatExactDecimal(addExactDecimals(nativeReceivedEth, { coefficient: -nativeSentEth.coefficient, scale: nativeSentEth.scale }))} ${nativeSymbol}`,
             inbound_amount_decimal: formatExactDecimal(nativeReceivedEth),
             outbound_amount_decimal: formatExactDecimal(nativeSentEth),
             net_amount_decimal: formatExactDecimal(
@@ -1038,9 +1106,15 @@ function buildEvmFundFlow(params: {
       : []),
     ...Array.from(tokenAssets.values()).map((asset) => {
       const net = asset.inbound - asset.outbound
-      const inboundExact = formatDecimalAmountExact(asset.inbound, asset.decimals)
-      const outboundExact = formatDecimalAmountExact(asset.outbound, asset.decimals)
-      const netExact = formatDecimalAmountExact(net, asset.decimals)
+      const inboundExact =
+        asset.decimals !== undefined
+          ? formatDecimalAmountExact(asset.inbound, asset.decimals)
+          : asset.inbound.toString()
+      const outboundExact =
+        asset.decimals !== undefined
+          ? formatDecimalAmountExact(asset.outbound, asset.decimals)
+          : asset.outbound.toString()
+      const netExact = asset.decimals !== undefined ? formatDecimalAmountExact(net, asset.decimals) : net.toString()
       return {
         asset_type: 'token',
         asset: asset.symbol ?? asset.assetId,
@@ -1048,16 +1122,25 @@ function buildEvmFundFlow(params: {
         symbol: asset.symbol,
         inbound_count: asset.inboundCount,
         outbound_count: asset.outboundCount,
-        inbound_amount: formatDecimalAmount(asset.inbound, asset.decimals, asset.symbol),
-        outbound_amount: formatDecimalAmount(asset.outbound, asset.decimals, asset.symbol),
-        net_amount: formatDecimalAmount(net, asset.decimals, asset.symbol),
+        inbound_amount:
+          asset.decimals !== undefined
+            ? formatDecimalAmount(asset.inbound, asset.decimals, asset.symbol)
+            : `${asset.inbound.toString()} (raw units)`,
+        outbound_amount:
+          asset.decimals !== undefined
+            ? formatDecimalAmount(asset.outbound, asset.decimals, asset.symbol)
+            : `${asset.outbound.toString()} (raw units)`,
+        net_amount:
+          asset.decimals !== undefined
+            ? formatDecimalAmount(net, asset.decimals, asset.symbol)
+            : `${net.toString()} (raw units)`,
         inbound_amount_decimal: inboundExact,
         outbound_amount_decimal: outboundExact,
         net_amount_decimal: netExact,
         inbound_amount_raw: asset.inbound.toString(),
         outbound_amount_raw: asset.outbound.toString(),
         net_amount_raw: net.toString(),
-        amount_decimals: asset.decimals,
+        ...(asset.decimals !== undefined ? { amount_decimals: asset.decimals } : {}),
         net_direction: net > 0n ? ('in' as const) : net < 0n ? ('out' as const) : ('flat' as const),
       }
     }),
@@ -1071,12 +1154,14 @@ function buildEvmFundFlow(params: {
 
   return {
     definition:
-      'Asset movement only. Includes positive native-value transfers and token transfers; excludes zero-value contract calls, which remain in activity.items.',
+      'Top-level successful native transfers and ERC-20 Transfer logs only; excludes reverted transactions, self-transfers, internal ETH traces, gas fees, and zero-value contract calls.',
     ranking_definition:
       'largest_movements contains up to three largest observed movements per asset. Amounts from different assets are not comparable.',
     summary: {
       inbound_events: inboundEvents,
       outbound_events: outboundEvents,
+      ...(selfTransferCount > 0 ? { self_transfers: selfTransferCount } : {}),
+      native_symbol: nativeSymbol,
       native_received_eth: formatExactDecimal(nativeReceivedEth),
       native_sent_eth: formatExactDecimal(nativeSentEth),
       native_net_eth: formatExactDecimal(
@@ -1572,6 +1657,19 @@ export function registerGetWalletSummaryTool(server: McpServer) {
         }
       }
 
+      if (chainType === 'hyperliquidReplicaCmds') {
+        throw createUnsupportedChainError({
+          toolName: 'portal_get_wallet_summary',
+          dataset,
+          actualChainType: chainType,
+          supportedChains: ['evm', 'solana', 'bitcoin', 'hyperliquidFills', 'tron'],
+          suggestions: [
+            'Use dataset "hyperliquid-fills" for Hyperliquid wallet fill summaries.',
+            'Use portal_debug_hyperliquid_query_replica_commands to inspect hyperliquid-replica-cmds actions.',
+          ],
+        })
+      }
+
       if (chainType === 'substrate') {
         throw createUnsupportedChainError({
           toolName: 'portal_get_wallet_summary',
@@ -1939,33 +2037,53 @@ export function registerGetWalletSummaryTool(server: McpServer) {
                 }>
               }
 
-              return (typedBlock.logs || []).map((log) => {
-                const tokenAddress = log.address.toLowerCase()
-                const rawValue = log.data
-                const tokenInfo = tokenMetadataByAddress.get(tokenAddress)
-                const decimals = tokenInfo?.decimals ?? 18
-                const formattedValue = formatTokenAmount(rawValue, decimals, tokenInfo?.symbol)
+              return (typedBlock.logs || [])
+                .filter(
+                  (log) =>
+                    Array.isArray(log.topics) &&
+                    log.topics.length === 3 &&
+                    typeof log.data === 'string' &&
+                    /^0x[0-9a-fA-F]{64}$/.test(log.data),
+                )
+                .map((log) => {
+                  const tokenAddress = log.address.toLowerCase()
+                  const rawValue = log.data
+                  const tokenInfo = tokenMetadataByAddress.get(tokenAddress)
+                  const decimals = tokenInfo?.decimals
+                  const rawBigInt = hexToBigInt(rawValue)
+                  const formattedValue =
+                    decimals !== undefined
+                      ? formatTokenAmount(rawValue, decimals, tokenInfo?.symbol)
+                      : `${rawBigInt.toString()} (raw units, decimals unknown)`
+                  const fromAddr = '0x' + (log.topics?.[1]?.slice(-40) || '')
+                  const toAddr = '0x' + (log.topics?.[2]?.slice(-40) || '')
+                  const direction =
+                    fromAddr === normalizedAddress && toAddr === normalizedAddress
+                      ? 'self'
+                      : fromAddr === normalizedAddress
+                        ? 'out'
+                        : 'in'
 
-                return {
-                  block_number: typedBlock.header?.number,
-                  timestamp: typedBlock.header?.timestamp,
-                  timestamp_human: typedBlock.header?.timestamp
-                    ? formatTimestamp(typedBlock.header.timestamp)
-                    : undefined,
-                  transaction_hash: log.transactionHash,
-                  log_index: log.logIndex,
-                  token_address: tokenAddress,
-                  token_name: tokenInfo?.name,
-                  token_symbol: tokenInfo?.symbol,
-                  token_decimals: decimals,
-                  from: '0x' + (log.topics?.[1]?.slice(-40) || ''),
-                  to: '0x' + (log.topics?.[2]?.slice(-40) || ''),
-                  value_raw: rawValue,
-                  value: formattedValue,
-                  value_decimal: hexToBigInt(rawValue).toString(),
-                  direction: '0x' + (log.topics?.[1]?.slice(-40) || '') === normalizedAddress ? 'out' : 'in',
-                } as WalletLogItem
-              })
+                  return {
+                    block_number: typedBlock.header?.number,
+                    timestamp: typedBlock.header?.timestamp,
+                    timestamp_human: typedBlock.header?.timestamp
+                      ? formatTimestamp(typedBlock.header.timestamp)
+                      : undefined,
+                    transaction_hash: log.transactionHash,
+                    log_index: log.logIndex,
+                    token_address: tokenAddress,
+                    token_name: tokenInfo?.name,
+                    token_symbol: tokenInfo?.symbol,
+                    ...(decimals !== undefined ? { token_decimals: decimals } : {}),
+                    from: fromAddr,
+                    to: toAddr,
+                    value_raw: rawValue,
+                    value: formattedValue,
+                    value_decimal: rawBigInt.toString(),
+                    direction,
+                  } as WalletLogItem
+                })
             }),
           ),
           limit_per_type,
@@ -2052,18 +2170,36 @@ export function registerGetWalletSummaryTool(server: McpServer) {
                 }>
               }
 
-              return (typedBlock.logs || []).map(
-                (log) =>
-                  ({
+              return (typedBlock.logs || [])
+                .filter((log) => {
+                  const topic0 = log.topics?.[0]?.toLowerCase()
+                  if (topic0 === EVENT_SIGNATURES.TRANSFER_ERC721) {
+                    return Array.isArray(log.topics) && log.topics.length === 4
+                  }
+                  return topic0 === EVENT_SIGNATURES.TRANSFER_SINGLE || topic0 === EVENT_SIGNATURES.TRANSFER_BATCH
+                })
+                .map((log) => {
+                  const topic0 = log.topics?.[0]?.toLowerCase()
+                  let tokenId: string | undefined
+                  if (topic0 === EVENT_SIGNATURES.TRANSFER_ERC721) {
+                    tokenId = log.topics?.[3] ? hexToBigInt(log.topics[3]).toString() : undefined
+                  } else if (
+                    topic0 === EVENT_SIGNATURES.TRANSFER_SINGLE &&
+                    typeof log.data === 'string' &&
+                    log.data.length >= 66
+                  ) {
+                    tokenId = hexToBigInt(`0x${log.data.slice(2, 66)}`).toString()
+                  }
+                  return {
                     block_number: typedBlock.header?.number,
                     timestamp: typedBlock.header?.timestamp,
                     transaction_hash: log.transactionHash,
                     log_index: log.logIndex,
                     contract_address: log.address,
-                    token_id: log.topics?.[3],
+                    ...(tokenId !== undefined ? { token_id: tokenId } : {}),
                     data: log.data,
-                  }) as WalletLogItem,
-              )
+                  } as WalletLogItem
+                })
             }),
           ),
           limit_per_type,
@@ -2225,6 +2361,7 @@ export function registerGetWalletSummaryTool(server: McpServer) {
         .map((item) => annotateWalletDirection(item, normalizedAddress))
       const topCounterparties = buildTopCounterparties(combinedActivity, normalizedAddress)
       const fundFlow = buildEvmFundFlow({
+        dataset,
         walletAddress: normalizedAddress,
         transactions,
         tokenTransfers,
@@ -2803,7 +2940,7 @@ async function buildNonEvmWalletSummary(params: {
           },
           fund_flow: fundFlow,
           assets: {
-            token_balance_changes: [],
+            token_balance_changes_status: 'not_queried',
           },
           solana: {
             fee_summary: {
@@ -2930,7 +3067,7 @@ async function buildNonEvmWalletSummary(params: {
               fields: {
                 block: { number: true, timestamp: true },
                 output: { transactionIndex: true, outputIndex: true, value: true, scriptPubKeyAddress: true },
-                transaction: { transactionIndex: true, hash: true },
+                transaction: { transactionIndex: true, txid: true, hash: true },
               },
               outputs: [{ scriptPubKeyAddress: [address], transaction: true }],
             },
@@ -2967,7 +3104,7 @@ async function buildNonEvmWalletSummary(params: {
                   prevoutValue: true,
                   prevoutScriptPubKeyAddress: true,
                 },
-                transaction: { transactionIndex: true, hash: true },
+                transaction: { transactionIndex: true, txid: true, hash: true },
               },
               inputs: [{ prevoutScriptPubKeyAddress: [address], transaction: true }],
             },
@@ -2994,8 +3131,11 @@ async function buildNonEvmWalletSummary(params: {
       .flatMap((block: any) => {
         const transactionHashes = new Map<number, string>(
           (block.transactions || [])
-            .filter((tx: any) => typeof tx.transactionIndex === 'number' && typeof tx.hash === 'string')
-            .map((tx: any) => [tx.transactionIndex, tx.hash]),
+            .filter(
+              (tx: any) =>
+                typeof tx.transactionIndex === 'number' && (typeof tx.txid === 'string' || typeof tx.hash === 'string'),
+            )
+            .map((tx: any) => [tx.transactionIndex, typeof tx.txid === 'string' ? tx.txid : tx.hash]),
         )
         const blockNumber = block.number ?? block.header?.number
         const timestamp = block.timestamp ?? block.header?.timestamp
@@ -3027,8 +3167,11 @@ async function buildNonEvmWalletSummary(params: {
       .flatMap((block: any) => {
         const transactionHashes = new Map<number, string>(
           (block.transactions || [])
-            .filter((tx: any) => typeof tx.transactionIndex === 'number' && typeof tx.hash === 'string')
-            .map((tx: any) => [tx.transactionIndex, tx.hash]),
+            .filter(
+              (tx: any) =>
+                typeof tx.transactionIndex === 'number' && (typeof tx.txid === 'string' || typeof tx.hash === 'string'),
+            )
+            .map((tx: any) => [tx.transactionIndex, typeof tx.txid === 'string' ? tx.txid : tx.hash]),
         )
         const blockNumber = block.number ?? block.header?.number
         const timestamp = block.timestamp ?? block.header?.timestamp
@@ -3253,7 +3396,11 @@ async function buildNonEvmWalletSummary(params: {
         execution: buildExecutionMetadata({
           mode,
           response_format: effectiveResponseFormat,
-          result_scope: fromBlock > requestedFromBlock ? 'partial_window' : 'complete_window',
+          result_scope: bitcoinHasMore
+            ? 'preview_page'
+            : fromBlock > requestedFromBlock
+              ? 'partial_window'
+              : 'complete_window',
           requested_blocks: Math.max(0, toBlock - requestedFromBlock + 1),
           analyzed_blocks: Math.max(0, toBlock - fromBlock + 1),
           estimated_scan_blocks: Math.max(0, toBlock - fromBlock + 1),
@@ -3498,8 +3645,6 @@ async function buildNonEvmWalletSummary(params: {
       const isRecipient = tx.recipient_base58 === base58Address
       const isSender = tx.sender_base58 === base58Address
       if (isRecipient && isSender) {
-        receivedSun += sunRaw
-        sentSun += sunRaw
         selfTransferCount += 1
       } else if (isRecipient) {
         receivedSun += sunRaw
@@ -3713,7 +3858,7 @@ async function buildNonEvmWalletSummary(params: {
         execution: buildExecutionMetadata({
           mode,
           response_format: effectiveResponseFormat,
-          result_scope: fromBlock > requestedFromBlock ? 'partial_window' : 'complete_window',
+          result_scope: tronHasMore ? 'preview_page' : !tronWindowComplete ? 'partial_window' : 'complete_window',
           requested_blocks: Math.max(0, toBlock - requestedFromBlock + 1),
           analyzed_blocks: Math.max(0, toBlock - fromBlock + 1),
           estimated_scan_blocks: Math.max(0, toBlock - fromBlock + 1),
@@ -3899,49 +4044,87 @@ async function buildNonEvmWalletSummary(params: {
     notices.push('Older Hyperliquid fills are available via _pagination.next_cursor.')
   }
   const byCoin = new Map<string, ExactDecimal>()
+  const byCoinFlow = new Map<
+    string,
+    { buyNotional: ExactDecimal; sellNotional: ExactDecimal; buyCount: number; sellCount: number }
+  >()
   const feeTotals = createHyperliquidFeeAccumulator()
   fills.forEach((fill: any) => {
     const coin = String(fill.coin || 'UNKNOWN')
     const price = parseExactDecimal(fill.px)
     const size = parseExactDecimal(fill.sz)
     if (price && size) {
-      byCoin.set(coin, addExactDecimals(byCoin.get(coin) ?? EXACT_DECIMAL_ZERO, multiplyExactDecimals(price, size)))
+      const notional = multiplyExactDecimals(price, size)
+      byCoin.set(coin, addExactDecimals(byCoin.get(coin) ?? EXACT_DECIMAL_ZERO, notional))
+      const normalizedSide = String(fill.side || '')
+        .trim()
+        .toLowerCase()
+      const isSell = normalizedSide === 'a' || normalizedSide === 'ask' || normalizedSide.includes('sell')
+      const flow = byCoinFlow.get(coin) ?? {
+        buyNotional: EXACT_DECIMAL_ZERO,
+        sellNotional: EXACT_DECIMAL_ZERO,
+        buyCount: 0,
+        sellCount: 0,
+      }
+      if (isSell) {
+        flow.sellNotional = addExactDecimals(flow.sellNotional, notional)
+        flow.sellCount += 1
+      } else {
+        flow.buyNotional = addExactDecimals(flow.buyNotional, notional)
+        flow.buyCount += 1
+      }
+      byCoinFlow.set(coin, flow)
     }
     accumulateHyperliquidFee(feeTotals, fill)
   })
   const feeSummary = summarizeHyperliquidFees(feeTotals)
-  const totalFees = feeSummary.fees_status === 'available' ? feeSummary.fees_by_token[0].total_fees : null
-  if (feeSummary.fee_notice) notices.push(feeSummary.fee_notice)
+  const totalFees = feeSummary.fees_status === 'available' ? (feeSummary.fees_by_token[0]?.total_fees ?? '0') : null
+  if (fills.length > 0 && feeSummary.fee_notice) notices.push(feeSummary.fee_notice)
   const sideBreakdown = fills.reduce((acc: Record<string, number>, fill: any) => {
     const side = String(fill.side || 'unknown')
     acc[side] = (acc[side] || 0) + 1
     return acc
   }, {})
   const coinFlows = Array.from(byCoin.entries())
-    .sort((left, right) => compareExactDecimals(right[1], left[1]))
-    .map(([coin, volume]) =>
-      buildSimpleAssetFlow({
+    .sort(
+      (left, right) =>
+        compareExactDecimals(right[1], left[1]) || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0),
+    )
+    .map(([coin]) => {
+      const flow = byCoinFlow.get(coin) ?? {
+        buyNotional: EXACT_DECIMAL_ZERO,
+        sellNotional: EXACT_DECIMAL_ZERO,
+        buyCount: 0,
+        sellCount: 0,
+      }
+      const net = addExactDecimals(flow.buyNotional, {
+        coefficient: -flow.sellNotional.coefficient,
+        scale: flow.sellNotional.scale,
+      })
+      return buildSimpleAssetFlow({
         assetType: 'hyperliquid_coin',
         asset: coin,
-        inboundCount: 0,
-        outboundCount: 0,
-        inboundAmount: `$0`,
-        outboundAmount: `$0`,
-        netAmount: `$${formatExactDecimal(volume)} traded`,
-        netDirection: 'flat',
-      }),
-    )
+        inboundCount: flow.buyCount,
+        outboundCount: flow.sellCount,
+        inboundAmount: `$${formatExactDecimal(flow.buyNotional)}`,
+        outboundAmount: `$${formatExactDecimal(flow.sellNotional)}`,
+        netAmount: `$${formatExactDecimal(net)}`,
+        netDirection: net.coefficient > 0n ? 'in' : net.coefficient < 0n ? 'out' : 'flat',
+      })
+    })
   const fillMovements = fills.map((fill: any) => {
     const price = parseExactDecimal(fill.px)
     const size = parseExactDecimal(fill.sz)
     const volume = price && size ? multiplyExactDecimals(price, size) : EXACT_DECIMAL_ZERO
     const volumeExact = formatExactDecimal(volume)
+    const normalizedSide = String(fill.side || '')
+      .trim()
+      .toLowerCase()
     return {
-      direction: String(fill.side || '')
-        .toLowerCase()
-        .includes('sell')
-        ? ('out' as const)
-        : ('in' as const),
+      direction:
+        normalizedSide === 'a' || normalizedSide === 'ask' || normalizedSide.includes('sell')
+          ? ('out' as const)
+          : ('in' as const),
       asset_type: 'hyperliquid_coin' as const,
       asset: String(fill.coin || 'UNKNOWN'),
       amount: `$${volumeExact}`,
@@ -4005,7 +4188,10 @@ async function buildNonEvmWalletSummary(params: {
         assets: {
           traded_coin_count: byCoin.size,
           volume_by_coin: Array.from(byCoin.entries())
-            .sort((left, right) => compareExactDecimals(right[1], left[1]))
+            .sort(
+              (left, right) =>
+                compareExactDecimals(right[1], left[1]) || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0),
+            )
             .map(([coin, volume]) => ({ coin, volume_usd: formatExactDecimal(volume) })),
         },
         hyperliquid: {
@@ -4024,7 +4210,9 @@ async function buildNonEvmWalletSummary(params: {
             dataKey: 'assets.volume_by_coin',
             rowCount: byCoin.size,
             title: 'Volume by coin',
-            subtitle: 'Coin-level notional volume for this wallet in the selected window',
+            subtitle: fillPage.hasMore
+              ? 'Coin-level notional volume on the returned fills page'
+              : 'Coin-level notional volume for this wallet in the selected window',
             keyField: 'coin',
             defaultSort: { key: 'volume_usd', direction: 'desc' },
             dense: true,
@@ -4123,7 +4311,9 @@ async function buildNonEvmWalletSummary(params: {
             id: 'coin-volume',
             kind: 'stat_list_panel',
             title: 'Volume by coin',
-            subtitle: 'Top coin exposure in the selected wallet window.',
+            subtitle: fillPage.hasMore
+              ? 'Top coin exposure on the returned fills page.'
+              : 'Top coin exposure in the selected wallet window.',
             data_key: 'assets.volume_by_coin',
             label_key: 'coin',
             value_key: 'volume_usd',

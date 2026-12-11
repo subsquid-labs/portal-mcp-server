@@ -121,7 +121,7 @@ describe('computeBitcoinBlockFees', () => {
     assert.equal(computed.blocks[0].fee_sats, 10_000_000n)
   })
 
-  it('never reports a negative block fee', () => {
+  it('excludes blocks whose non-coinbase outputs exceed inputs instead of reporting negative fees', () => {
     const records = [
       block(
         9,
@@ -136,6 +136,7 @@ describe('computeBitcoinBlockFees', () => {
       ),
     ]
     const computed = computeBitcoinBlockFees({ inputRecords: records, outputRecords: records })
-    assert.equal(computed.blocks[0].fee_sats, 0n)
+    assert.deepEqual(computed.blocks, [])
+    assert.deepEqual(computed.excluded_blocks, [9])
   })
 })

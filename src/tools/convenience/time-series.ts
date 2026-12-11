@@ -26,7 +26,7 @@ import {
   multiplyExactDecimals,
   parseExactDecimal,
 } from '../../helpers/exact-decimal.js'
-import { portalFetchStream, portalFetchStreamRangeVisit } from '../../helpers/fetch.js'
+import { portalFetchStream, portalFetchStreamRange, portalFetchStreamRangeVisit } from '../../helpers/fetch.js'
 import { formatBTC, formatDuration, formatResult, formatTimestamp, formatUSD } from '../../helpers/format.js'
 import { registerPortalTool } from '../../helpers/mcp-registration.js'
 import { buildTimeSeriesPipesRecipe } from '../../helpers/pipes-recipe.js'
@@ -102,7 +102,7 @@ const SUPPORTED_METRICS: Record<SupportedFamily, readonly TimeSeriesMetric[]> = 
     'unique_addresses',
   ],
   solana: ['transaction_count', 'unique_addresses', 'tps', 'avg_fee', 'success_rate', 'slots_per_hour'],
-  bitcoin: ['transaction_count', 'unique_addresses', 'fees_btc', 'block_size_bytes'],
+  bitcoin: ['transaction_count', 'fees_btc', 'block_size_bytes'],
   hyperliquid: ['volume', 'fill_count', 'unique_traders'],
   tron: ['transaction_count', 'unique_addresses'],
 }
@@ -149,7 +149,7 @@ type BucketAccumulator = {
   lastBlockNumber?: number
   blocksInBucket: number
   txCount: number
-  gasPriceSum: number
+  gasPriceSum: bigint
   gasPriceCount: number
   gasUsedSum: number
   utilizationSum: number
@@ -284,7 +284,7 @@ function createBucketAccumulators(
     bucketTimestamp: seriesStartTimestamp + bucketIndex * intervalSeconds,
     blocksInBucket: 0,
     txCount: 0,
-    gasPriceSum: 0,
+    gasPriceSum: 0n,
     gasPriceCount: 0,
     gasUsedSum: 0,
     utilizationSum: 0,
@@ -463,7 +463,15 @@ function getMetricNoun(metric: TimeSeriesMetric): string {
 }
 
 function isAdditiveMetric(metric: TimeSeriesMetric): boolean {
-  return ['transaction_count', 'gas_used', 'fees_btc', 'block_size_bytes', 'volume', 'fill_count'].includes(metric)
+  return ['transaction_count', 'gas_used', 'fees_btc', 'volume', 'fill_count'].includes(metric)
+}
+
+function roundTimeSeriesMetricValue(metric: TimeSeriesMetric, value: number): number {
+  if (!Number.isFinite(value)) return 0
+  if (metric === 'avg_gas_price' && value > 0 && value < 0.1) {
+    return parseFloat(value.toFixed(6))
+  }
+  return parseFloat(value.toFixed(2))
 }
 
 function formatBucketTime(timestamp: unknown): string | undefined {
@@ -505,19 +513,37 @@ function buildTimeSeriesAnswer(params: {
   /* The from_timestamp/to_timestamp span, which "last <duration>" would misdate. */
   windowLabel?: string
 }): string {
-  const values = params.timeSeries
-    .map((row) => {
-      const value =
-        typeof row.value === 'number' ? row.value : typeof row.value === 'string' ? Number(row.value) : Number.NaN
-      return Number.isFinite(value) ? value : undefined
-    })
-    .filter((value): value is number => value !== undefined)
+  const readRowValue = (row: Record<string, unknown>): number | undefined => {
+    const value =
+      typeof row.value === 'number' ? row.value : typeof row.value === 'string' ? Number(row.value) : Number.NaN
+    return Number.isFinite(value) ? value : undefined
+  }
+  const hasPresenceInfo = params.timeSeries.some(
+    (row) => typeof row.blocks_in_bucket === 'number' || typeof row.has_fills === 'boolean',
+  )
+  const isRowFilled = (row: Record<string, unknown>): boolean => {
+    if (typeof row.blocks_in_bucket === 'number') return row.blocks_in_bucket > 0
+    if (typeof row.has_fills === 'boolean') return row.has_fills
+    return true
+  }
+  const filledRows = hasPresenceInfo ? params.timeSeries.filter(isRowFilled) : params.timeSeries
+  const avgRows =
+    !isAdditiveMetric(params.metric) || params.observedSpanSeconds !== undefined
+      ? filledRows.length > 0
+        ? filledRows
+        : params.timeSeries
+      : params.timeSeries.filter((row) => row.bucket_complete !== false).length > 0 &&
+          params.timeSeries.some((row) => typeof row.bucket_complete === 'boolean')
+        ? params.timeSeries.filter((row) => row.bucket_complete !== false)
+        : params.timeSeries
+  const values = params.timeSeries.map(readRowValue).filter((value): value is number => value !== undefined)
+  const avgValues = avgRows.map(readRowValue).filter((value): value is number => value !== undefined)
   const bucketCount = Math.max(params.timeSeries.length, values.length, 1)
   const total = values.reduce((sum, value) => sum + value, 0)
-  const avg = total / Math.max(values.length, 1)
+  const avg = avgValues.reduce((sum, value) => sum + value, 0) / Math.max(avgValues.length, 1)
   const peak = params.timeSeries.reduce<{ value: number; row?: Record<string, unknown> }>(
     (best, row) => {
-      const value = typeof row.value === 'number' && Number.isFinite(row.value) ? row.value : Number.NEGATIVE_INFINITY
+      const value = readRowValue(row) ?? Number.NEGATIVE_INFINITY
       return value > best.value ? { value, row } : best
     },
     { value: Number.NEGATIVE_INFINITY },
@@ -573,9 +599,13 @@ function buildSimpleSeriesUi(params: {
   avgValuePath?: string
   primaryValuePath?: string
   primaryLabel?: string
+  primaryFormat?: TableValueFormat
+  primaryUnit?: string
   tableId?: string
   followUpActions?: Array<{ label: string; intent: 'show_raw' | 'zoom_in' | 'compare_previous'; target?: string }>
 }): ReturnType<typeof buildPortalUi> {
+  const primaryFormat = params.primaryFormat ?? params.valueFormat
+  const primaryUnit = params.primaryFormat !== undefined ? params.primaryUnit : params.unit
   const metricCards = [
     buildMetricCard({
       id: 'filled-buckets',
@@ -589,8 +619,8 @@ function buildSimpleSeriesUi(params: {
             id: 'primary-value',
             label: params.primaryLabel ?? params.metricLabel,
             value_path: params.primaryValuePath,
-            format: params.valueFormat,
-            ...(params.unit ? { unit: params.unit } : {}),
+            format: primaryFormat,
+            ...(primaryUnit ? { unit: primaryUnit } : {}),
             emphasis: 'primary',
           }),
         ]
@@ -635,6 +665,7 @@ function buildComparePreviousUi(metric: TimeSeriesMetric): ReturnType<typeof bui
   const metricLabel = getMetricLabel(metric)
   const valueFormat = getMetricValueFormat(metric)
   const unit = getMetricUnit(metric)
+  const additive = isAdditiveMetric(metric)
 
   return buildPortalUi({
     version: 'portal_ui_v1',
@@ -648,7 +679,7 @@ function buildComparePreviousUi(metric: TimeSeriesMetric): ReturnType<typeof bui
     metric_cards: [
       buildMetricCard({
         id: 'current-total',
-        label: 'Current total',
+        label: additive ? 'Current total' : 'Current average',
         value_path: 'summary_rows[0].current_value',
         format: valueFormat,
         ...(unit ? { unit } : {}),
@@ -656,7 +687,7 @@ function buildComparePreviousUi(metric: TimeSeriesMetric): ReturnType<typeof bui
       }),
       buildMetricCard({
         id: 'previous-total',
-        label: 'Previous total',
+        label: additive ? 'Previous total' : 'Previous average',
         value_path: 'summary_rows[0].previous_value',
         format: valueFormat,
         ...(unit ? { unit } : {}),
@@ -869,7 +900,19 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
         from_timestamp,
         to_timestamp,
       })
-      const isHyperliquid = chainType === 'hyperliquidFills' || chainType === 'hyperliquidReplicaCmds'
+      if (chainType === 'hyperliquidReplicaCmds') {
+        throw createUnsupportedChainError({
+          toolName: 'portal_get_time_series',
+          dataset,
+          actualChainType: chainType,
+          supportedChains: ['evm', 'solana', 'bitcoin', 'hyperliquidFills', 'tron'],
+          suggestions: [
+            'Use dataset "hyperliquid-fills" for Hyperliquid trading volume, fill_count, or unique_traders time series.',
+            'Use portal_debug_hyperliquid_query_replica_commands to inspect hyperliquid-replica-cmds actions.',
+          ],
+        })
+      }
+      const isHyperliquid = chainType === 'hyperliquidFills'
       const notices: string[] = []
       let pipesRecipe = buildTimeSeriesPipesRecipe({
         network: dataset,
@@ -947,6 +990,23 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           supportedMetrics: ['transaction_count'],
           reason: 'group_by="contract" is currently supported only for EVM transaction_count.',
         })
+      }
+
+      if (address) {
+        const supportsAddressFilter =
+          (chainType === 'evm' &&
+            ['transaction_count', 'transactions_per_block', 'unique_addresses'].includes(metric)) ||
+          (chainType === 'tron' && ['transaction_count', 'unique_addresses'].includes(metric))
+        if (!supportsAddressFilter) {
+          throw new ActionableError(
+            `address filtering in portal_get_time_series is not supported for metric "${metric}" on ${dataset} (${chainType}).`,
+            [
+              'Omit address for network-wide series on this chain/metric.',
+              'On EVM, address filtering applies to transaction_count, transactions_per_block, and unique_addresses (direct tx.to). On Tron, it applies to transaction_count and unique_addresses.',
+            ],
+            { dataset, chain_type: chainType, metric, address },
+          )
+        }
       }
 
       if (compare_previous) {
@@ -1071,30 +1131,46 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             `Current and previous series trimmed to the most recent ${maxSeriesBuckets} buckets because the caller requested a bounded preview.`,
           )
         }
-        const summaryRows = [
-          {
-            label: 'Total',
-            current_value: Number(currentSeries.timeSeries.reduce((sum, point) => sum + point.value, 0).toFixed(2)),
-            previous_value: Number(previousSeries.timeSeries.reduce((sum, point) => sum + point.value, 0).toFixed(2)),
-          },
+        const additive = isAdditiveMetric(metric)
+        const currentAvgBase = currentSeries.timeSeries.filter((point) =>
+          additive ? true : (point.blocks_in_bucket ?? 1) > 0,
+        )
+        const previousAvgBase = previousSeries.timeSeries.filter((point) =>
+          additive ? true : (point.blocks_in_bucket ?? 1) > 0,
+        )
+        const currentAvgValues = currentAvgBase.length > 0 ? currentAvgBase : currentSeries.timeSeries
+        const previousAvgValues = previousAvgBase.length > 0 ? previousAvgBase : previousSeries.timeSeries
+        const rawSummaryRows = [
+          ...(additive
+            ? [
+                {
+                  label: 'Total',
+                  current_value: roundTimeSeriesMetricValue(
+                    metric,
+                    currentSeries.timeSeries.reduce((sum, point) => sum + point.value, 0),
+                  ),
+                  previous_value: roundTimeSeriesMetricValue(
+                    metric,
+                    previousSeries.timeSeries.reduce((sum, point) => sum + point.value, 0),
+                  ),
+                },
+              ]
+            : []),
           {
             label: 'Average bucket value',
-            current_value: Number(
-              (
-                currentSeries.timeSeries.reduce((sum, point) => sum + point.value, 0) /
-                Math.max(1, currentSeries.timeSeries.length)
-              ).toFixed(2),
+            current_value: roundTimeSeriesMetricValue(
+              metric,
+              currentAvgValues.reduce((sum, point) => sum + point.value, 0) / Math.max(1, currentAvgValues.length),
             ),
-            previous_value: Number(
-              (
-                previousSeries.timeSeries.reduce((sum, point) => sum + point.value, 0) /
-                Math.max(1, previousSeries.timeSeries.length)
-              ).toFixed(2),
+            previous_value: roundTimeSeriesMetricValue(
+              metric,
+              previousAvgValues.reduce((sum, point) => sum + point.value, 0) / Math.max(1, previousAvgValues.length),
             ),
           },
-        ].map((row) => ({
+        ]
+        const summaryRows = rawSummaryRows.map((row) => ({
           ...row,
-          delta: Number((row.current_value - row.previous_value).toFixed(2)),
+          delta: roundTimeSeriesMetricValue(metric, row.current_value - row.previous_value),
           pct_change:
             row.previous_value === 0
               ? null
@@ -1104,14 +1180,15 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
         const compareCoverage = buildBucketCoverage({
           expectedBuckets: currentSeries.coverage.expected_buckets,
           returnedBuckets: currentSeries.coverage.returned_buckets,
-          filledBuckets: currentSeries.coverage.filled_buckets,
+          filledBuckets: Math.min(currentSeries.coverage.filled_buckets, previousSeries.coverage.filled_buckets),
           anchor: 'timestamp_window',
           windowComplete:
             currentSeries.coverage.window_complete === true && previousSeries.coverage.window_complete === true,
         })
 
+        const isHistoricalAnchor = to_timestamp !== undefined
         const resultMessage = withWindowNotice(
-          `Compared ${metric} over the current window (${describeTimeWindowInput(duration)}) versus the immediately previous matching window.`,
+          `Compared ${metric} over the current window (${windowLabel ?? describeTimeWindowInput(duration)}) versus the immediately previous matching window.`,
           longWindowNotice,
         )
 
@@ -1122,8 +1199,8 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               interval,
               duration,
               compare_previous: true,
-              window_anchor: 'latest_block',
-              bucket_alignment: 'anchored_to_latest_block',
+              window_anchor: isHistoricalAnchor ? 'timestamp_window' : 'latest_block',
+              bucket_alignment: isHistoricalAnchor ? 'anchored_to_timestamp_window' : 'anchored_to_latest_block',
             },
             chart: buildTimeSeriesChart({
               interval,
@@ -1249,7 +1326,10 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             current_series: currentSeriesRows,
             previous_series: previousSeriesRows,
             bucket_deltas: trimmedBucketDeltas,
-            gap_diagnostics: currentSeries.gapDiagnostics,
+            gap_diagnostics: {
+              current: currentSeries.gapDiagnostics,
+              previous: previousSeries.gapDiagnostics,
+            },
           },
           resultMessage,
           {
@@ -1263,7 +1343,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               interval,
               duration,
               compare_previous: true,
-              range_kind: 'timeframe',
+              range_kind: isHistoricalAnchor ? 'timestamp_range' : 'timeframe',
               ...(longWindowNotice ? { notes: [longWindowNotice] } : {}),
             }),
             pipes: pipesRecipe,
@@ -1372,12 +1452,14 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
         const buckets = Array.from({ length: expectedBuckets }, (_, bucketIndex) => ({
           timestamp: seriesStartTimestamp + bucketIndex * intervalSeconds,
           total_transactions: 0,
+          blocks: new Set<number>(),
           contract_counts: new Map<string, number>(),
         }))
 
         await visitGroupedContractRange((record) => {
           const block = record as {
-            header?: { timestamp?: number }
+            number?: number
+            header?: { number?: number; timestamp?: number }
             timestamp?: number
             transactions?: Array<{ to?: string }>
           }
@@ -1388,6 +1470,10 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             expectedBuckets - 1,
           )
           if (bucketIndex < 0) return
+          const blockNum = block.number ?? block.header?.number
+          if (typeof blockNum === 'number') {
+            buckets[bucketIndex].blocks.add(blockNum)
+          }
           for (const tx of block.transactions || []) {
             if (!tx.to) continue
             const contract = tx.to.toLowerCase()
@@ -1403,7 +1489,10 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
 
         const topContracts = Array.from(contractTotals.entries())
           .map(([address, count]) => ({ address, transaction_count: count }))
-          .sort((a, b) => b.transaction_count - a.transaction_count)
+          .sort(
+            (a, b) =>
+              b.transaction_count - a.transaction_count || (a.address < b.address ? -1 : a.address > b.address ? 1 : 0),
+          )
           .slice(0, group_limit)
           .map((item, index) => ({ rank: index + 1, ...item }))
 
@@ -1416,21 +1505,26 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             rank: contract.rank,
             transaction_count: bucket.contract_counts.get(contract.address) || 0,
             value: bucket.contract_counts.get(contract.address) || 0,
-            blocks_in_bucket: bucket.total_transactions > 0 ? 1 : 0,
+            blocks_in_bucket: bucket.blocks.size > 0 ? bucket.blocks.size : bucket.total_transactions > 0 ? 1 : 0,
           })),
         )
-        const filledBuckets = buckets.filter((bucket) => bucket.total_transactions > 0).length
+        const filledBuckets = buckets.filter((bucket) => bucket.blocks.size > 0 || bucket.total_transactions > 0).length
+        const groupedWindowComplete =
+          firstObservedTimestamp !== undefined ? firstObservedTimestamp <= seriesStartTimestamp : true
         const gapDiagnostics = buildBucketGapDiagnostics({
           buckets: buckets.map((bucket, bucketIndex) => ({
             bucket_index: bucketIndex,
             timestamp: bucket.timestamp,
-            blocks_in_bucket: bucket.total_transactions > 0 ? 1 : 0,
+            blocks_in_bucket: bucket.blocks.size > 0 ? bucket.blocks.size : bucket.total_transactions > 0 ? 1 : 0,
           })),
           intervalSeconds,
           isFilled: (bucket) => bucket.blocks_in_bucket > 0,
           anchor: 'latest_block',
-          windowComplete: firstObservedTimestamp !== undefined ? firstObservedTimestamp <= seriesStartTimestamp : true,
+          windowComplete: groupedWindowComplete,
         })
+        notices.push(
+          'group_by="contract" ranks direct top-level transaction recipients (tx.to), which may include EOAs and exclude internal contract calls.',
+        )
         const resultMessage = withWindowNotice(
           `Tracked ${topContracts.length} top contracts over ${describeTimeWindowInput(duration)} in ${interval} buckets.`,
           longWindowNotice,
@@ -1521,6 +1615,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               returnedBuckets: expectedBuckets,
               filledBuckets,
               anchor: 'latest_block',
+              windowComplete: groupedWindowComplete,
             }),
             execution: buildExecutionMetadata({
               mode,
@@ -1552,6 +1647,17 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
       ) {
         const head = await getBlockHead(dataset)
         const durationSeconds = parseTimeframeToSeconds(duration)
+        const solanaResolvedWindow = await resolveTimeframeOrBlocks({
+          dataset,
+          ...(from_timestamp !== undefined || to_timestamp !== undefined
+            ? {
+                from_timestamp,
+                to_timestamp,
+              }
+            : {
+                timeframe: duration,
+              }),
+        })
         const loadSolanaSeries = () =>
           computeSolanaTimeSeries({
             dataset,
@@ -1564,6 +1670,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             interval,
             duration,
             trimIncompleteLastBucket: false,
+            resolved_window: solanaResolvedWindow,
             ...(from_timestamp !== undefined || to_timestamp !== undefined
               ? {
                   from_timestamp,
@@ -1719,7 +1826,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               finality: 'latest',
               headBlockNumber: head.number,
               windowToBlock: solanaResult.to_block,
-              resolvedWindow: { range_kind: 'timeframe' },
+              resolvedWindow: solanaResolvedWindow,
             }),
             coverage: buildBucketCoverage({
               expectedBuckets: solanaResult.expected_buckets,
@@ -1809,6 +1916,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
         if (metric === 'volume') {
           fillFields.px = true
           fillFields.sz = true
+          fillFields.crossed = true
         }
         if (metric === 'unique_traders') {
           fillFields.user = true
@@ -1823,6 +1931,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           return bucket
         }
 
+        let unknownCrossedFills = 0
         await visitHyperliquidFillBlocks({
           dataset,
           fromBlock,
@@ -1844,10 +1953,14 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               const bucket = getBucket(bucketTimestamp)
               bucket.fills += 1
               if (metric === 'volume') {
-                const price = parseExactDecimal(fill.px)
-                const size = parseExactDecimal(fill.sz)
-                if (price && size && price.coefficient > 0n && size.coefficient > 0n) {
-                  bucket.volume = addExactDecimals(bucket.volume, multiplyExactDecimals(price, size))
+                if (fill.crossed === true) {
+                  const price = parseExactDecimal(fill.px)
+                  const size = parseExactDecimal(fill.sz)
+                  if (price && size && price.coefficient > 0n && size.coefficient > 0n) {
+                    bucket.volume = addExactDecimals(bucket.volume, multiplyExactDecimals(price, size))
+                  }
+                } else if (fill.crossed !== false) {
+                  unknownCrossedFills += 1
                 }
               }
               if (metric === 'unique_traders' && typeof fill.user === 'string') {
@@ -1895,13 +2008,27 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           unit: getMetricUnit(metric) ?? (metric === 'unique_traders' ? 'traders' : 'count'),
           aggregation:
             metric === 'volume'
-              ? 'sum_price_times_size_per_bucket'
+              ? 'sum_single_sided_taker_price_times_size_per_bucket'
               : metric === 'unique_traders'
                 ? 'distinct_trader_addresses_per_bucket'
                 : 'fill_rows_per_bucket',
           presence_field: 'has_fills',
           presence_semantics: 'true when at least one valid fill row falls inside the bucket and requested time window',
         }
+        const hyperliquidNotices = [
+          ...notices,
+          ...(metric === 'volume'
+            ? ['Hyperliquid volume buckets sum deduplicated single-sided taker volume (crossed=true).']
+            : metric === 'fill_count'
+              ? ['Hyperliquid fill_count counts raw fill rows (each matched trade produces maker and taker rows).']
+              : []),
+          ...(unknownCrossedFills > 0
+            ? [
+                `${unknownCrossedFills.toLocaleString()} fill(s) lacked a boolean crossed flag and were excluded from single-sided taker volume.`,
+              ]
+            : []),
+          ...getTimestampWindowNotices(resolvedWindow),
+        ]
         const resultMessage = withWindowNotice(
           buildTimeSeriesAnswer({
             dataset,
@@ -1973,9 +2100,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           resultMessage,
           {
             toolName: 'portal_get_time_series',
-            ...(notices.length + getTimestampWindowNotices(resolvedWindow).length > 0
-              ? { notices: [...notices, ...getTimestampWindowNotices(resolvedWindow)] }
-              : {}),
+            ...(hyperliquidNotices.length > 0 ? { notices: hyperliquidNotices } : {}),
             freshness: buildQueryFreshness({
               finality: 'latest',
               headBlockNumber: head.number,
@@ -2015,6 +2140,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               unit: getMetricUnit(metric),
               primaryValuePath: 'summary.total_buckets',
               primaryLabel: 'Buckets',
+              primaryFormat: 'integer',
             }),
             metadata: {
               network: dataset,
@@ -2139,6 +2265,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               timeSeries,
               fromBlock: scanFrom,
               toBlock,
+              ...(scanCapped ? { observedSpanSeconds: scannedSpanSeconds } : {}),
             }),
             longWindowNotice,
           )
@@ -2249,7 +2376,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             },
           )
         }
-        const blockResults = (await portalFetchStream(
+        const blockResults = (await portalFetchStreamRange(
           `${PORTAL_URL}/datasets/${dataset}/stream`,
           {
             type: 'bitcoin',
@@ -2257,13 +2384,15 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             toBlock,
             includeAllBlocks: true,
             fields: {
-              block: { number: true, timestamp: true },
+              block: { number: true, timestamp: true, size: true },
               transaction: { transactionIndex: true, size: true },
             },
             transactions: [{}],
           },
           { maxBytes: 100 * 1024 * 1024 },
-        )) as TimeSeriesBlock[]
+        )) as Array<
+          TimeSeriesBlock & { size?: number; header?: { number?: number; timestamp?: number; size?: number } }
+        >
         if (blockResults.length === 0) throw new Error('No data available for this time period')
 
         const firstTimestamp = getBlockTimestamp(blockResults[0])!
@@ -2286,16 +2415,23 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           bucket.firstBlockNumber = bucket.firstBlockNumber ?? blockNumber
           bucket.lastBlockNumber = blockNumber
           bucket.txCount += block.transactions?.length || 0
-          bucket.gasUsedSum += (block.transactions || []).reduce((sum, tx: any) => sum + Number(tx.size || 0), 0)
+          const headerBlockSize = block.size ?? block.header?.size
+          const blockSizeBytes =
+            typeof headerBlockSize === 'number' && Number.isFinite(headerBlockSize) && headerBlockSize > 0
+              ? headerBlockSize
+              : (block.transactions || []).reduce((sum, tx: any) => sum + Number(tx.size || 0), 0)
+          bucket.gasUsedSum += blockSizeBytes
         })
         const timeSeries = buckets.map((bucket) => ({
           bucket_index: bucket.bucketIndex,
           timestamp: bucket.bucketTimestamp,
           timestamp_human: formatTimestamp(bucket.bucketTimestamp),
           blocks_in_bucket: bucket.blocksInBucket,
-          value: bucket.gasUsedSum,
+          value: bucket.blocksInBucket > 0 ? Math.round(bucket.gasUsedSum / bucket.blocksInBucket) : 0,
         }))
         const filledBuckets = buckets.filter((bucket) => bucket.blocksInBucket > 0).length
+        const blockSizeWindowComplete =
+          resolvedWindow.from_lookup?.resolution === 'verified_boundary' || firstTimestamp <= seriesStartTimestamp
         const resultMessage = withWindowNotice(
           buildTimeSeriesAnswer({
             dataset,
@@ -2313,6 +2449,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           {
             summary: {
               metric,
+              metric_definition: 'Average Bitcoin block size in bytes across blocks observed in each bucket.',
               interval,
               duration,
               from_block: fromBlock,
@@ -2348,7 +2485,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               intervalSeconds,
               isFilled: (bucket) => bucket.blocks_in_bucket > 0,
               anchor: 'latest_block',
-              windowComplete: firstTimestamp <= seriesStartTimestamp,
+              windowComplete: blockSizeWindowComplete,
             }),
             time_series: timeSeries,
           },
@@ -2367,6 +2504,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
               returnedBuckets: timeSeries.length,
               filledBuckets,
               anchor: 'latest_block',
+              windowComplete: blockSizeWindowComplete,
             }),
             execution: buildExecutionMetadata({
               mode,
@@ -2585,7 +2723,8 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           }
 
           if (chunk.length === 0) {
-            break
+            currentFrom = plannedTo + 1
+            continue
           }
 
           sortResults(chunk)
@@ -2632,7 +2771,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
 
         sortResults(results)
 
-        while (mode === 'deep' && !address && backfillAttempts < 2) {
+        while (mode === 'deep' && !address && !hasTimestamps && backfillAttempts < 2) {
           const firstBlock = results[0]
           const lastBlock = results[results.length - 1]
           const firstResultBlockNumber = getBlockNumber(firstBlock)
@@ -2744,8 +2883,10 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           if (metric === 'avg_gas_price') {
             const baseFeePerGas = getBlockBigIntString(typedBlock, 'baseFeePerGas')
             if (baseFeePerGas) {
-              bucket.gasPriceSum += parseInt(baseFeePerGas)
-              bucket.gasPriceCount++
+              try {
+                bucket.gasPriceSum += BigInt(baseFeePerGas)
+                bucket.gasPriceCount++
+              } catch {}
             }
             return
           }
@@ -2795,7 +2936,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           } else if (metric === 'transactions_per_block') {
             value = bucket.blocksInBucket > 0 ? bucket.txCount / bucket.blocksInBucket : 0
           } else if (metric === 'avg_gas_price') {
-            value = bucket.gasPriceCount > 0 ? bucket.gasPriceSum / bucket.gasPriceCount / 1e9 : 0
+            value = bucket.gasPriceCount > 0 ? Number(bucket.gasPriceSum) / bucket.gasPriceCount / 1e9 : 0
           } else if (metric === 'gas_used') {
             value = bucket.gasUsedSum
           } else if (metric === 'block_utilization') {
@@ -2809,7 +2950,7 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
             timestamp: bucket.bucketTimestamp,
             timestamp_human: formatTimestamp(bucket.bucketTimestamp),
             blocks_in_bucket: bucket.blocksInBucket,
-            value: parseFloat(value.toFixed(2)),
+            value: roundTimeSeriesMetricValue(metric, value),
           }
 
           if (bucket.firstBlockNumber !== undefined && bucket.lastBlockNumber !== undefined) {
@@ -2819,10 +2960,14 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           return entry
         })
 
-        const values = timeSeries.map((t) => t.value as number)
-        const avg = values.reduce((sum, v) => sum + v, 0) / values.length
-        const min = Math.min(...values)
-        const max = Math.max(...values)
+        const isRateOrRatioMetric = !isAdditiveMetric(metric)
+        const statBuckets = isRateOrRatioMetric
+          ? timeSeries.filter((point) => Number(point.blocks_in_bucket ?? 0) > 0)
+          : timeSeries
+        const statValues = (statBuckets.length > 0 ? statBuckets : timeSeries).map((t) => t.value as number)
+        const avg = statValues.length > 0 ? statValues.reduce((sum, v) => sum + v, 0) / statValues.length : 0
+        const min = statValues.length > 0 ? Math.min(...statValues) : 0
+        const max = statValues.length > 0 ? Math.max(...statValues) : 0
         const filledBuckets = buckets.filter((bucket) => bucket.blocksInBucket > 0).length
         const observedSpanSeconds = Math.max(0, endTimestamp - firstResultTimestamp)
         const observedCoveragePct =
@@ -2833,6 +2978,9 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           window_anchor: 'latest_block',
           bucket_alignment: 'anchored_to_latest_block',
           metric,
+          ...(metric === 'avg_gas_price'
+            ? { metric_definition: 'Average block baseFeePerGas in gwei (excludes priority tips).' }
+            : {}),
           interval,
           duration,
           mode,
@@ -2846,9 +2994,9 @@ export function registerGetTimeSeriesDataTool(server: McpServer) {
           observed_span_seconds: observedSpanSeconds,
           observed_span_formatted: formatDuration(observedSpanSeconds),
           statistics: {
-            avg: parseFloat(avg.toFixed(2)),
-            min: parseFloat(min.toFixed(2)),
-            max: parseFloat(max.toFixed(2)),
+            avg: roundTimeSeriesMetricValue(metric, avg),
+            min: roundTimeSeriesMetricValue(metric, min),
+            max: roundTimeSeriesMetricValue(metric, max),
           },
           ...(effectiveFromBlock !== requestedFromBlock ? { requested_from_block: requestedFromBlock } : {}),
         }

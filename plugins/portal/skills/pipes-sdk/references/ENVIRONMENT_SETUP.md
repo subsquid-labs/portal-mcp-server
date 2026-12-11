@@ -17,9 +17,9 @@ This guide helps you:
 Before building indexers, ensure you have:
 
 - [ ] Node.js v22 LTS (>= 22.15.0 — required by `@subsquid/pipes`; avoid v25.x)
-- [ ] npm >= 8.0.0 and pnpm/pnpx available for the pinned Pipes CLI
+- [ ] npm >= 8.0.0 (`npx` runs `@subsquid/pipes-cli@1.0.0`); if using pnpm, `pnpm >= 10.5`
 - [ ] Docker running
-- [ ] ClickHouse container (for local development)
+- [ ] ClickHouse container (`clickhouse/clickhouse-server:26.8` for local development)
 - [ ] Access to Subsquid Portal API
 - [ ] TypeScript >= 5.0.0
 
@@ -27,7 +27,7 @@ Before building indexers, ensure you have:
 
 ### 1. Node.js
 
-**Required Version**: >= 22.15.0. `@subsquid/pipes` 1.0 beta declares `engines.node >= 22.15.0`, so v20 no longer qualifies.
+**Required Version**: >= 22.15.0. `@subsquid/pipes@1.0.0` declares `engines.node >= 22.15.0`, so v20 no longer qualifies.
 
 **WARNING: Avoid Node.js v25.x** — It has known zstd decompression bugs that cause random crashes when streaming data from the Portal API into ClickHouse.
 
@@ -69,13 +69,13 @@ export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
 
 ### 2. Package Manager
 
-**Required**: npm >= 8.0.0 plus pnpm/pnpx for the CLI commands in this skill. Bun can install and run a generated project, but Bun alone does not provide `pnpx`.
+**Required**: npm >= 8.0.0 (`npx` runs `@subsquid/pipes-cli@1.0.0`). If you choose `pnpm` for generated projects, **`pnpm >= 10.5`** is required because CLI `1.0.0`'s generated `pnpm-workspace.yaml` omits `packages`. Bun can also install and run generated projects.
 
-**Check npm**:
+**Check npm / pnpm**:
 ```bash
 npm --version
 npx --version  # Should come with npm
-pnpx --version
+pnpm --version # Optional; >= 10.5 if used
 ```
 
 **Check bun** (optional project package manager):
@@ -85,7 +85,7 @@ bun --version
 
 **Install bun** (optional): use its official package-manager instructions at https://bun.sh/docs/installation. Do not pipe a downloaded script into a shell.
 
-**Note**: npm comes with Node.js. Install pnpm with Corepack or the official pnpm installer before running `pnpx @subsquid/pipes-cli@...` commands.
+**Note**: npm comes with Node.js. If using pnpm, upgrade to `>= 10.5` via Corepack or the official pnpm installer.
 
 ### 3. Docker
 
@@ -137,7 +137,7 @@ docker run -d \
   --name clickhouse \
   -p 127.0.0.1:8123:8123 \
   -e CLICKHOUSE_PASSWORD=default \
-  clickhouse/clickhouse-server
+  clickhouse/clickhouse-server:26.8
 ```
 
 **Verify connection**:
@@ -163,7 +163,7 @@ docker run -d \
   --name postgres \
   -p 127.0.0.1:5432:5432 \
   -e POSTGRES_PASSWORD=default \
-  postgres:16
+  postgres:18
 ```
 
 ### 6. TypeScript
@@ -273,12 +273,12 @@ npx tsc
 
 ```bash
 # Test CLI availability
-pnpx @subsquid/pipes-cli@1.0.0-beta.3 --version
+npx @subsquid/pipes-cli@1.0.0 --version
 ```
 
-**Note**: No local SDK installation needed - CLI is used via pnpx
+**Note**: No local SDK installation needed — CLI runs via `npx`.
 
-**Manual (non-CLI) setups**: the SDK is in **1.0.0 beta**. On 2026-11-11 npm `latest` and the CLI-generated `"^1.0.0-beta.10"` range installed `1.0.0-beta.11`, while the `beta` tag still pointed to `1.0.0-beta.4`. Prefer an exact pin or the generated caret range, and recheck with `npm view @subsquid/pipes dist-tags --json`. Do **not** pin the floating `"beta"` or `"alpha"` dist-tags: `beta` lags `latest`, `alpha` resolved to `1.0.0-alpha.25` on that date, and floating tags make builds non-reproducible. A plain `"^1.0.0"` excludes prereleases and resolves to nothing until stable 1.0.0 is published. For the CLI, pin the exact version `@subsquid/pipes-cli@1.0.0-beta.3`. On 2026-11-11 its `latest` tag pointed to `1.0.0-beta.3`, but `beta` pointed to the older `1.0.0-beta.2` and `alpha` to `1.0.0-alpha.6`, so neither tag is a safe substitute (`npm view @subsquid/pipes-cli dist-tags --json`).
+**Manual (non-CLI) setups**: `@subsquid/pipes`, `@subsquid/pipes-cli`, and `@subsquid/pipes-ui` are stable at **`1.0.0`** on the npm `latest` dist-tag (checked 2026-12-11; re-check with `npm view @subsquid/pipes dist-tags --json`). Pin `"1.0.0"` or `"^1.0.0"` — do **not** pin the floating `"beta"` or `"alpha"` dist-tags, which still point at older prereleases. For the CLI, pin `@subsquid/pipes-cli@1.0.0`.
 
 ## Platform-Specific Notes
 
@@ -376,7 +376,7 @@ STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST https://portal.sqd.dev/d
 
 # Pipes CLI
 echo -n "Pipes CLI: "
-pnpx @subsquid/pipes-cli@1.0.0-beta.3 --version > /dev/null 2>&1 && echo "Available" || echo "Failed"
+npx @subsquid/pipes-cli@1.0.0 --version > /dev/null 2>&1 && echo "Available" || echo "Failed"
 
 echo ""
 echo "=== Setup Complete ==="
@@ -420,7 +420,7 @@ docker ps
 docker stop <container-id>
 
 # Option B: Use different port
-docker run -d --name clickhouse -p 127.0.0.1:8124:8123 -e CLICKHOUSE_PASSWORD clickhouse/clickhouse-server
+docker run -d --name clickhouse -p 127.0.0.1:8124:8123 -e CLICKHOUSE_PASSWORD=default clickhouse/clickhouse-server:26.8
 # Update CLICKHOUSE_URL to http://localhost:8124
 ```
 
@@ -471,7 +471,7 @@ docker run -d \
   --name clickhouse \
   -p 127.0.0.1:8123:8123 \
   -e CLICKHOUSE_PASSWORD=default \
-  clickhouse/clickhouse-server
+  clickhouse/clickhouse-server:26.8
 
 # Wait a few seconds
 sleep 5
@@ -507,12 +507,12 @@ Once environment is verified:
 
 # 3. Start ClickHouse
 docker run -d --name clickhouse -p 127.0.0.1:8123:8123 \
-  -e CLICKHOUSE_PASSWORD clickhouse/clickhouse-server
+  -e CLICKHOUSE_PASSWORD clickhouse/clickhouse-server:26.8
 
 # 4. Verify
 node --version
 docker ps
-pnpx @subsquid/pipes-cli@1.0.0-beta.3 --version
+npx @subsquid/pipes-cli@1.0.0 --version
 
 # 5. Ready to build!
 ```

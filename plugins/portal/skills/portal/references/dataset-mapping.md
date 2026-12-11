@@ -1,6 +1,6 @@
 # Portal Dataset Names
 
-Maps common chain names to Portal dataset slugs. The public catalog returned **106 entries on 2026-11-11**, 34 of them real-time; the SQD docs round coverage to "110+ networks", which includes private datasets such as Arc. Re-check with:
+Maps common chain names to Portal dataset slugs. The public catalog returned **106 entries on 2026-12-11**, 34 of them real-time; the SQD docs round coverage to "110+ networks", which includes private datasets such as Arc. Re-check with:
 
 ```bash
 curl -sS https://portal.sqd.dev/datasets                    # public catalog: dataset, aliases, real_time
@@ -84,7 +84,7 @@ Substrate datasets are finalized-history only.
 | Bittensor EVM | `bittensor-mainnet-evm` |
 | Peaq (EVM) | `peaq-mainnet` |
 
-Testnets for these chains are in the [catalog snapshot](#public-catalog-snapshot-2026-11-11-106-entries).
+Testnets for these chains are in the [catalog snapshot](#public-catalog-snapshot-2026-12-11-106-entries).
 
 ## Solana-VM (SVM) Datasets
 
@@ -172,7 +172,7 @@ shibuya-substrate shiden-mainnet shiden-substrate skale-nebula sora-mainnet subs
 superseed-mainnet tanssi ternoa turing-avail turing-mainnet
 ```
 
-## Public Catalog Snapshot (2026-11-11, 106 entries)
+## Public Catalog Snapshot (2026-12-11, 106 entries)
 
 Grep this block for a slug, then confirm it with `/metadata` before use. The live catalog is the source of truth; this copy saves a request when the name is already here.
 

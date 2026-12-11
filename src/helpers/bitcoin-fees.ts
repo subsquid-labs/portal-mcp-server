@@ -148,10 +148,14 @@ export function computeBitcoinBlockFees(params: {
       continue
     }
     const fee = inputs.inputSats - outputs.outputSats
+    if (fee < 0n) {
+      excluded.push(number)
+      continue
+    }
     blocks.push({
       block_number: number,
       timestamp: inputs.timestamp || outputs.timestamp,
-      fee_sats: fee < 0n ? 0n : fee,
+      fee_sats: fee,
       transaction_count: [...outputs.txIndexes].filter((index) => index !== 0).length,
       input_count: inputs.inputs,
       output_count: outputs.outputs,

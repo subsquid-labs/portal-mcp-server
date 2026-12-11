@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 
 import { getBlockHead, resolveDataset } from '../../cache/datasets.js'
-import { EVENT_NAMES, PORTAL_URL } from '../../constants/index.js'
+import { EVENT_NAMES, EVENT_SIGNATURES, PORTAL_URL } from '../../constants/index.js'
 import { detectChainType } from '../../helpers/chain.js'
 import { createUnsupportedChainError } from '../../helpers/errors.js'
 import { portalFetchStreamRangeVisit } from '../../helpers/fetch.js'
@@ -99,9 +99,9 @@ export function registerGetContractActivityTool(server: McpServer) {
       let windowDescription = timeframe
 
       if (isBlockCount && from_timestamp === undefined && to_timestamp === undefined) {
-        const blockRange = parseInt(timeframe)
+        const blockRange = Math.max(1, parseInt(timeframe, 10))
         toBlock = head.number
-        fromBlock = Math.max(0, toBlock - blockRange)
+        fromBlock = Math.max(0, toBlock - blockRange + 1)
         resolvedWindow = {
           from_block: fromBlock,
           to_block: toBlock,
@@ -145,6 +145,18 @@ export function registerGetContractActivityTool(server: McpServer) {
       const analyzedToBlock = toBlock
       const windowComplete = analyzedFromBlock <= requestedFromBlock && analyzedToBlock >= requestedToBlock
 
+      const NEUTRAL_EVENT_LABELS: Record<string, string> = {
+        [EVENT_SIGNATURES.UNISWAP_V2_SWAP]: 'Swap (v2-style)',
+        [EVENT_SIGNATURES.UNISWAP_V3_SWAP]: 'Swap (v3-style)',
+        [EVENT_SIGNATURES.UNISWAP_V4_SWAP]: 'Swap (v4-style)',
+        [EVENT_SIGNATURES.UNISWAP_V4_INITIALIZE]: 'Initialize (v4-style)',
+        [EVENT_SIGNATURES.SYNC]: 'Sync',
+        [EVENT_SIGNATURES.DEPOSIT]: 'Deposit',
+        [EVENT_SIGNATURES.WITHDRAWAL]: 'Withdrawal',
+        [EVENT_SIGNATURES.INCREASE_LIQUIDITY]: 'IncreaseLiquidity (v3-style)',
+        [EVENT_SIGNATURES.DECREASE_LIQUIDITY]: 'DecreaseLiquidity (v3-style)',
+      }
+
       // Query 1: Transactions to contract (standard preset — no input hex bloat)
       const txQuery = {
         type: 'evm',
@@ -152,32 +164,36 @@ export function registerGetContractActivityTool(server: McpServer) {
         toBlock: analyzedToBlock,
         fields: {
           block: { number: true, timestamp: true },
-          transaction: { ...TRANSACTION_FIELD_PRESETS.standard.transaction },
+          transaction: { ...TRANSACTION_FIELD_PRESETS.standard.transaction, status: true },
         },
         transactions: [{ to: [normalizedContract] }],
       }
 
       // Contract activity aggregates all data, allow higher byte cap for dense chains
       const callerCounts = new Map<string, number>()
-      const uniqueCallerHashes = new Set<number>()
       let totalTransactions = 0
+      let failedTransactionsExcluded = 0
       await portalFetchStreamRangeVisit(`${PORTAL_URL}/datasets/${dataset}/stream`, txQuery, {
         maxBytes: 100 * 1024 * 1024,
         onRecord: (record) => {
-          const transactions = (record as { transactions?: Array<{ from?: string }> }).transactions || []
+          const transactions =
+            (record as { transactions?: Array<{ from?: string; status?: number }> }).transactions || []
 
-          totalTransactions += transactions.length
           transactions.forEach((tx) => {
+            if (tx.status === 0) {
+              failedTransactionsExcluded += 1
+              return
+            }
+            totalTransactions += 1
             if (!tx.from) return
             const from = tx.from.toLowerCase()
             callerCounts.set(from, (callerCounts.get(from) || 0) + 1)
-            uniqueCallerHashes.add(hashString53(from))
           })
         },
       })
 
       const topCallers = Array.from(callerCounts.entries())
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
         .slice(0, 10)
         .map(([address, count]) => ({ address, interaction_count: count }))
 
@@ -204,11 +220,18 @@ export function registerGetContractActivityTool(server: McpServer) {
 
             events.forEach((event) => {
               const topic0 = event.topics?.[0] || 'unknown'
-              const eventName = EVENT_NAMES[topic0] || topic0
+              const eventName = NEUTRAL_EVENT_LABELS[topic0.toLowerCase()] || EVENT_NAMES[topic0] || topic0
               eventsByType[eventName] = (eventsByType[eventName] || 0) + 1
             })
           },
         })
+      }
+
+      notices.push(
+        'interactions and unique_callers count direct top-level transactions (tx.to === contract_address) and exclude internal calls and reverted transactions (status=0).',
+      )
+      if (failedTransactionsExcluded > 0) {
+        notices.push(`Excluded ${failedTransactionsExcluded.toLocaleString()} reverted transactions (status=0).`)
       }
 
       const summary = {
@@ -223,7 +246,9 @@ export function registerGetContractActivityTool(server: McpServer) {
         mode,
         interactions: {
           total_transactions: totalTransactions,
-          unique_callers: uniqueCallerHashes.size,
+          unique_callers: callerCounts.size,
+          failed_transactions_excluded: failedTransactionsExcluded,
+          scope: 'direct_top_level_successful_transactions',
           top_callers: topCallers,
           // Removed all_callers: massive array that bloats response unnecessarily
         },
@@ -239,7 +264,7 @@ export function registerGetContractActivityTool(server: McpServer) {
       return formatResult(
         summary,
         [
-          `Contract ${normalizedContract}: ${totalTransactions} interactions from ${uniqueCallerHashes.size} unique callers, ${totalEvents} events`,
+          `Contract ${normalizedContract}: ${totalTransactions} direct interactions from ${callerCounts.size} unique callers${include_events ? `, ${totalEvents} events` : ''}`,
           ...(!windowComplete
             ? [
                 `Partial fast-mode coverage: analyzed blocks ${analyzedFromBlock}-${analyzedToBlock} of requested ${requestedFromBlock}-${requestedToBlock}.`,

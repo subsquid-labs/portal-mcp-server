@@ -51,7 +51,7 @@ The split between the last two matters: `availability_error` means a later attem
 | `expired_credential` | `authentication_error` | 403 | Key is past its expiry |
 | `portal_not_allowed` | `permission_error` | 403 | Key is not valid on this Portal deployment |
 | `dataset_not_allowed` | `permission_error` | 403 | Key does not cover the requested dataset |
-| `overloaded` | `rate_limit_error` | 529 (proxied 429/529) | At capacity; **always** carries `Retry-After` (seconds, ≥ 1, never an HTTP date) |
+| `overloaded` | `rate_limit_error` | 529 (proxied 429/529) | At capacity — including when Portal's global stream byte budget is reached (reason `memory`); **always** carries `Retry-After` (seconds, ≥ 1, never an HTTP date) |
 | `no_workers` | `availability_error` | 503 | No worker currently holds the requested data |
 | `retries_exhausted` | `availability_error` | 503 | Workers reachable; every attempt failed transiently |
 | `upstream_unavailable` | `availability_error` | 502 (proxied 5xx) | A data source the Portal depends on is down; may preserve the source's `Retry-After` |
@@ -95,6 +95,8 @@ A client that omits `parentBlockHash` on resume gets no conflict signal and sile
 - `authentication_error` and `permission_error` never carry `Retry-After`; waiting cannot make the same credential valid or broaden its scope.
 - The Portal does not prescribe a give-up policy — hand-rolled clients should cap total attempts or elapsed time themselves and surface the last `error.type`/`code`/`request_id` when giving up.
 - CORS exposes `retry-after` and `x-request-id` (plus the `x-sqd-*` stream metadata headers), so browser clients can read them.
+- **Adaptive stream windows (Portal v0.17.0+):** `/stream` and `/finalized-stream` use adaptive read-ahead windows and per-stream/global byte budgets by default. Sparse queries speed up automatically and dense streams self-throttle instead of exhausting Portal memory; when the global byte budget is hit, new streams receive `529` `overloaded` (reason `memory`) with `Retry-After`. A request can opt into a fixed read-ahead window with `?adaptive=false`.
+- **Service status:** for persistent `502`/`503`/`529` errors across datasets, check <https://status.sqd.dev/> or fetch the agent-readable status at <https://status.sqd.dev/status.md>.
 
 ## Client Sketch
 

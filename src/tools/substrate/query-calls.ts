@@ -257,6 +257,7 @@ export function registerSubstrateQueryCallsTool(server: McpServer) {
         ],
       }
 
+      const allowedCallNames = call_names?.length ? new Set(call_names) : undefined
       const cursorSkip = paginationCursor?.skip_inclusive_block ?? 0
       const fetchLimit = limit + cursorSkip + 1
       const { records: blocks, scan: recentScan } = await portalFetchRecentRecordsWithScan(
@@ -264,6 +265,16 @@ export function registerSubstrateQueryCallsTool(server: McpServer) {
         query,
         {
           itemKeys: ['calls'],
+          ...(allowedCallNames
+            ? {
+                countItems: (record) => {
+                  const calls = (record as { calls?: Array<{ name?: string }> })?.calls
+                  return Array.isArray(calls)
+                    ? calls.filter((call) => allowedCallNames.has(String(call.name ?? ''))).length
+                    : 0
+                },
+              }
+            : {}),
           limit: fetchLimit,
           chunkSize: 200,
         },
@@ -275,6 +286,7 @@ export function registerSubstrateQueryCallsTool(server: McpServer) {
           include_extrinsic,
           include_stack,
           include_events,
+          ...(call_names?.length ? { call_names } : {}),
         }).map((item) => normalizeSubstrateCallResult(item) as SubstrateCallItem),
       )
 

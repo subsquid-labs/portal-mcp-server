@@ -367,14 +367,11 @@ export function buildSectionCoverage(params: {
   failedSections?: string[]
 }): SectionCoverage {
   /* result_complete used to be `!hasMore` alone. A wallet summary whose
-     transactions section failed upstream still had nothing more to page, so it
-     reported result_complete: true beside its own completeness object saying
-     result_complete: false with failed_sections: ["transactions"]. The server's
-     instructions tell clients to check _coverage before claiming completeness,
-     so the field they were told to trust was the one that was wrong: a caller
-     obeying it concluded it had a complete view of a wallet whose transactions
-     were never fetched. A section that never arrived is missing data, whatever
-     the pager says. */
+     transactions section failed upstream still had nothing more to page, so
+     _coverage reported result_complete: true beside a completeness object
+     saying result_complete: false with failed_sections: ["transactions"].
+     Clients check _coverage to decide completeness, so any failed section must
+     also mark _coverage.result_complete false. */
   const failedSections = Array.from(new Set(params.failedSections ?? []))
   const windowComplete = params.windowComplete ?? true
   return {

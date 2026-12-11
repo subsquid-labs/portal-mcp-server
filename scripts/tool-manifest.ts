@@ -1648,6 +1648,22 @@ export const TOOL_SPECS: ToolSpec[] = [
         data.volume_by_coin !== undefined || data.overview !== undefined,
         'Expected Hyperliquid analytics sections',
       )
+      if (data.overview) {
+        assert(
+          data.overview.volume_basis === 'single_sided_taker',
+          'Expected single-sided taker market volume basis in Hyperliquid analytics',
+        )
+        assert(
+          typeof data.overview.total_volume_usd === 'number' &&
+            typeof data.overview.total_fill_notional_usd === 'number' &&
+            data.overview.total_volume_usd <= data.overview.total_fill_notional_usd + 1e-6,
+          'Single-sided taker market volume must not exceed two-sided fill notional',
+        )
+        assert(
+          data.overview.long_short_basis === 'taker_opening_notional',
+          'Expected taker opening notional basis for long_short_ratio',
+        )
+      }
       expectWindowMetadata(data, 'portal_hyperliquid_get_analytics')
     },
   },

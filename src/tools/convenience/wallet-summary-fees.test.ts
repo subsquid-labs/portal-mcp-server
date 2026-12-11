@@ -142,3 +142,55 @@ it('wallet summaries preserve signed fee tokens and disclose unavailable USD tot
   }
   assert.ok(requestedFeeTokens.every((requested) => requested === true))
 })
+
+it('maps Hyperliquid ask side A to out and bid side B to in on wallet movements', async (t) => {
+  type Payload = {
+    fund_flow: {
+      largest_movements: Array<{ direction: string; asset: string; amount_decimal: string }>
+    }
+  }
+  let callTool: ((args: Record<string, unknown>) => Promise<{ structuredContent: Payload }>) | undefined
+  const server = {
+    registerTool: (
+      _name: string,
+      config: { inputSchema: z.ZodType<Record<string, unknown>> },
+      handler: (args: Record<string, unknown>, context: unknown) => Promise<{ structuredContent: Payload }>,
+    ) => {
+      callTool = (args) => handler(config.inputSchema.parse(args), {})
+    },
+  } as unknown as McpServer
+  registerGetWalletSummaryTool(server)
+  assert.ok(callTool)
+
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    if (url.pathname === '/datasets')
+      return Response.json([{ dataset: 'hyperliquid-fills', aliases: [], metadata: { kind: 'hyperliquidFills' } }])
+    if (url.pathname.endsWith('/head') || url.pathname.endsWith('/finalized-head'))
+      return Response.json({ number: 100_000 })
+    if (url.pathname.endsWith('/metadata')) return Response.json({ start_block: 0 })
+    const query = JSON.parse(String(init?.body))
+    return Response.json({
+      header: { number: query.toBlock, timestamp: 1_800_000_000 },
+      fills: [
+        { fillIndex: 0, coin: 'BTC', px: '100', sz: '3', side: 'A', fee: '0.5', feeToken: 'USDC' },
+        { fillIndex: 1, coin: 'ETH', px: '100', sz: '2', side: 'B', fee: '0.2', feeToken: 'USDC' },
+      ],
+    })
+  })
+
+  const payload = (
+    await callTool({
+      network: 'hyperliquid-fills',
+      address: '0xaaaa000000000000000000000000000000000001',
+      timeframe: '10',
+      limit_per_type: 4,
+      response_format: 'full',
+    })
+  ).structuredContent
+
+  const btc = payload.fund_flow.largest_movements.find((m) => m.asset === 'BTC')
+  const eth = payload.fund_flow.largest_movements.find((m) => m.asset === 'ETH')
+  assert.equal(btc?.direction, 'out')
+  assert.equal(eth?.direction, 'in')
+})

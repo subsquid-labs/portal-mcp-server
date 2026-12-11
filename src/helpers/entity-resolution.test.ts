@@ -11,11 +11,16 @@ describe('entity-resolution token list chain mapping', () => {
     assert.equal(getTokenListChainForDataset('tron-mainnet'), 'tron')
   })
 
-  it('returns undefined for chains without a CoinGecko token list or non-EVM testnets', () => {
+  it('returns undefined for chains without a CoinGecko token list or EVM/non-EVM testnets', () => {
     assert.equal(getTokenListChainForDataset('bitcoin-mainnet'), undefined)
     assert.equal(getTokenListChainForDataset('polkadot'), undefined)
     assert.equal(getTokenListChainForDataset('solana-devnet'), undefined)
     assert.equal(getTokenListChainForDataset('tron-shasta'), undefined)
     assert.equal(getTokenListChainForDataset('tron-nile'), undefined)
+    assert.equal(getTokenListChainForDataset('ethereum-sepolia'), undefined)
+    assert.equal(getTokenListChainForDataset('base-sepolia'), undefined)
+    assert.equal(getTokenListChainForDataset('arbitrum-sepolia'), undefined)
+    assert.equal(getTokenListChainForDataset('optimism-sepolia'), undefined)
+    assert.equal(getTokenListChainForDataset('polygon-amoy'), undefined)
   })
 })

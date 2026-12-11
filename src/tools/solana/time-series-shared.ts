@@ -75,7 +75,7 @@ type BucketData = {
   slots: number
   txCount: number
   errorCount: number
-  totalFees: number
+  totalFees: bigint
   wallets: Set<number>
   minTimestamp: number
   maxTimestamp: number
@@ -137,14 +137,18 @@ function createBucket(): BucketData {
     slots: 0,
     txCount: 0,
     errorCount: 0,
-    totalFees: 0,
+    totalFees: 0n,
     wallets: new Set<number>(),
     minTimestamp: Infinity,
     maxTimestamp: 0,
   }
 }
 
-async function fetchSolanaBlockTimestamp(dataset: string, blockNumber: number): Promise<number | undefined> {
+async function fetchSolanaBlockTimestamp(
+  dataset: string,
+  blockNumber: number,
+  minFallbackBlock?: number,
+): Promise<number | undefined> {
   const result = await portalFetchStream(
     `${PORTAL_URL}/datasets/${dataset}/stream`,
     {
@@ -165,7 +169,35 @@ async function fetchSolanaBlockTimestamp(dataset: string, blockNumber: number): 
   )
 
   const firstBlock = result[0] as { header?: { timestamp?: number }; timestamp?: number } | undefined
-  return firstBlock?.header?.timestamp ?? firstBlock?.timestamp
+  const directTs = firstBlock?.header?.timestamp ?? firstBlock?.timestamp
+  if (directTs !== undefined) return directTs
+
+  if (minFallbackBlock === undefined || blockNumber <= minFallbackBlock) return undefined
+  const fallbackFrom = Math.max(minFallbackBlock, blockNumber - 64)
+  const fallbackBlocks = await portalFetchStream(
+    `${PORTAL_URL}/datasets/${dataset}/stream`,
+    {
+      type: 'solana',
+      fromBlock: fallbackFrom,
+      toBlock: blockNumber,
+      includeAllBlocks: true,
+      fields: {
+        block: {
+          timestamp: true,
+        },
+      },
+    },
+    {
+      maxBlocks: 65,
+      maxBytes: 2 * 1024 * 1024,
+    },
+  )
+  for (let index = fallbackBlocks.length - 1; index >= 0; index -= 1) {
+    const candidate = fallbackBlocks[index] as { header?: { timestamp?: number }; timestamp?: number } | undefined
+    const ts = candidate?.header?.timestamp ?? candidate?.timestamp
+    if (ts !== undefined) return ts
+  }
+  return undefined
 }
 
 function aggregateBucketTransactions(
@@ -183,7 +215,8 @@ function aggregateBucketTransactions(
       break
     case 'avg_fee':
       txs.forEach((tx) => {
-        bucket.totalFees += parseInt(tx.fee || '0', 10) || 0
+        const feeText = String(tx.fee ?? '0')
+        if (/^\d+$/.test(feeText)) bucket.totalFees += BigInt(feeText)
       })
       break
     case 'success_rate':
@@ -243,7 +276,7 @@ export async function computeSolanaTimeSeries({
 
   const effectiveFrom = fromBlock
   const slotSpan = endBlock - effectiveFrom + 1
-  const endTimestamp = await fetchSolanaBlockTimestamp(dataset, endBlock)
+  const endTimestamp = await fetchSolanaBlockTimestamp(dataset, endBlock, effectiveFrom)
   if (endTimestamp === undefined) {
     throw new Error('Could not resolve the ending Solana block timestamp for time series bucketing')
   }
@@ -285,12 +318,15 @@ export async function computeSolanaTimeSeries({
             const ts = block.header?.timestamp ?? block.timestamp
             if (!ts) return
 
+            const rawBucketIndex = Math.floor((ts - seriesStartTimestamp) / intervalSeconds)
+            if (rawBucketIndex < 0) return
+            const bucketIndex =
+              ts === endTimestamp && rawBucketIndex === expectedBuckets ? expectedBuckets - 1 : rawBucketIndex
+            if (bucketIndex >= expectedBuckets) return
+
             returnedBlocks++
             if (firstObservedTimestamp === undefined || ts < firstObservedTimestamp) firstObservedTimestamp = ts
             if (lastObservedTimestamp === undefined || ts > lastObservedTimestamp) lastObservedTimestamp = ts
-
-            const bucketIndex = Math.floor((ts - seriesStartTimestamp) / intervalSeconds)
-            if (bucketIndex >= expectedBuckets || bucketIndex < 0) return
 
             const bucket = buckets[bucketIndex]
             bucket.slots++
@@ -314,16 +350,25 @@ export async function computeSolanaTimeSeries({
     throw new Error('No data available for this time period')
   }
 
+  const observedWindowStartTimestamp = resolvedWindow.from_lookup?.block_timestamp ?? firstObservedTimestamp
   const unit = UNIT_BY_METRIC[metric]
   let timeSeries = buckets
     .map((data, bucketIndex) => {
       const bucketTimestamp = seriesStartTimestamp + bucketIndex * intervalSeconds
-      const timeSpan = data.maxTimestamp > data.minTimestamp ? data.maxTimestamp - data.minTimestamp : data.slots * 0.4
+      const bucketEndTimestamp = Math.min(endTimestamp, bucketTimestamp + intervalSeconds)
+      const effectiveBucketStart =
+        bucketIndex === 0 &&
+        observedWindowStartTimestamp !== undefined &&
+        observedWindowStartTimestamp > bucketTimestamp &&
+        observedWindowStartTimestamp < bucketEndTimestamp
+          ? observedWindowStartTimestamp
+          : bucketTimestamp
+      const effectiveIntervalSeconds = Math.max(1, bucketEndTimestamp - effectiveBucketStart)
 
       let value: number
       switch (metric) {
         case 'tps':
-          value = timeSpan > 0 ? data.txCount / timeSpan : 0
+          value = data.txCount / effectiveIntervalSeconds
           break
         case 'transaction_count':
           value = data.txCount
@@ -332,13 +377,13 @@ export async function computeSolanaTimeSeries({
           value = data.wallets.size
           break
         case 'avg_fee':
-          value = data.txCount > 0 ? data.totalFees / data.txCount : 0
+          value = data.txCount > 0 ? Number(data.totalFees) / data.txCount : 0
           break
         case 'success_rate':
           value = data.txCount > 0 ? ((data.txCount - data.errorCount) / data.txCount) * 100 : 0
           break
         case 'slots_per_hour':
-          value = timeSpan > 0 ? (data.slots / timeSpan) * 3600 : 0
+          value = (data.slots / effectiveIntervalSeconds) * 3600
           break
         default:
           value = 0
@@ -366,7 +411,14 @@ export async function computeSolanaTimeSeries({
     }
   }
 
-  const values = timeSeries.map((point) => point.value)
+  const isRateMetric =
+    metric === 'avg_fee' || metric === 'success_rate' || metric === 'tps' || metric === 'slots_per_hour'
+  const statPoints = isRateMetric
+    ? timeSeries.filter((point) =>
+        metric === 'avg_fee' || metric === 'success_rate' ? point.txs_in_bucket > 0 : point.slots_in_bucket > 0,
+      )
+    : timeSeries
+  const values = (statPoints.length > 0 ? statPoints : timeSeries).map((point) => point.value)
   const avg = values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : 0
   let min = Infinity
   let max = -Infinity
@@ -468,7 +520,8 @@ async function visitSolanaTimeSeriesRange({
       )
 
       if (processedBlocks === 0) {
-        break
+        currentFrom = chunkTo + 1
+        continue
       }
 
       chunksFetched++

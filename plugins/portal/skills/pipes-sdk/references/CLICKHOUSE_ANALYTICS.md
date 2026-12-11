@@ -261,7 +261,7 @@ import { createClient } from '@clickhouse/client'
 
 const client = createClient({
   url: 'http://localhost:8123',
-  database: 'my_dashboard',
+  database: 'my_dashboard', // note: ClickHouse server container uses CLICKHOUSE_DB
   username: 'default',
   password: 'default',
   clickhouse_settings: {

@@ -274,3 +274,82 @@ describe('compare_previous scan-block enforcement', () => {
     assert.equal(seriesStreamCalls, 0)
   })
 })
+
+describe('Hyperliquid time-series volume deduplication', () => {
+  it('sums single-sided taker volume (crossed=true) and discloses the basis', async (t) => {
+    clearDatasetCaches()
+    t.after(() => clearDatasetCaches())
+
+    type Payload = {
+      metric_definition: { aggregation: string }
+      time_series: Array<{ value: string | number; has_fills: boolean }>
+      _notice?: string
+      _notices?: string[]
+    }
+    let callTool: ((args: Record<string, unknown>) => Promise<{ structuredContent: Payload }>) | undefined
+    const server = {
+      registerTool: (
+        _name: string,
+        config: { inputSchema: z.ZodType<Record<string, unknown>> },
+        handler: (args: Record<string, unknown>, context: unknown) => Promise<{ structuredContent: Payload }>,
+      ) => {
+        callTool = (args) => handler(config.inputSchema.parse(args), {})
+      },
+    } as unknown as McpServer
+    registerGetTimeSeriesDataTool(server)
+    assert.ok(callTool)
+
+    const fromTs = 1_781_784_000
+    const toTs = 1_781_784_299
+    t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/datasets') {
+        return Response.json([{ dataset: 'hyperliquid-fills', aliases: [], metadata: { kind: 'hyperliquidFills' } }])
+      }
+      if (url.pathname.endsWith('/head') || url.pathname.endsWith('/finalized-head')) {
+        return Response.json({ number: 2_000 })
+      }
+      if (url.pathname.endsWith('/metadata')) return Response.json({ start_block: 0 })
+      if (url.pathname.includes('/timestamps/')) {
+        const ts = Number(url.pathname.split('/').at(-2))
+        return Response.json({ block_number: 1_000 + (ts - fromTs) })
+      }
+      const query = JSON.parse(String(init?.body ?? '{}'))
+      if (query.fills) {
+        assert.equal(query.fields?.fill?.crossed, true, 'volume time series must request crossed')
+        if (query.fromBlock > 1_010 || query.toBlock < 1_010) {
+          return new Response('')
+        }
+        return new Response(
+          `${JSON.stringify({
+            header: { number: 1_010, timestamp: (fromTs + 10) * 1000 },
+            fills: [
+              { time: (fromTs + 10) * 1000, px: '60000', sz: '1', crossed: true },
+              { time: (fromTs + 10) * 1000, px: '60000', sz: '1', crossed: false },
+            ],
+          })}\n`,
+        )
+      }
+      const rows = Array.from({ length: query.toBlock - query.fromBlock + 1 }, (_, i) => {
+        const number = query.fromBlock + i
+        return JSON.stringify({ header: { number, timestamp: (fromTs + (number - 1_000)) * 1000 } })
+      })
+      return new Response(`${rows.join('\n')}\n`)
+    })
+
+    const payload = (
+      await callTool({
+        network: 'hyperliquid-fills',
+        metric: 'volume',
+        interval: '5m',
+        from_timestamp: fromTs,
+        to_timestamp: toTs,
+      })
+    ).structuredContent
+
+    assert.equal(payload.metric_definition.aggregation, 'sum_single_sided_taker_price_times_size_per_bucket')
+    assert.equal(payload.time_series[0].value, '60000')
+    const emittedNotices = payload._notices ?? (payload._notice ? [payload._notice] : [])
+    assert.ok(emittedNotices.some((notice) => /single-sided taker volume/i.test(notice)))
+  })
+})

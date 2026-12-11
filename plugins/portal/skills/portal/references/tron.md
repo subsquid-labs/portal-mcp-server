@@ -460,20 +460,22 @@ The `asset` filter matches the raw hex `asset_name` verbatim (`31303035313537` =
 - **Add topic0/sighash** — another 10x on busy contracts (USDT especially)
 - **Use narrow block ranges** while exploring (Tron produces a block every 3 seconds — ~28,800 blocks/day)
 - **Request only needed fields** — skip `rawDataHex`, `signature`, `parameter` unless required
-- **Resolve time ranges** with `GET /datasets/tron-mainnet/timestamps/{unix-seconds}/block` — input is Unix **seconds** (divide the ms stream timestamps by 1000 first). On tron-mainnet the answer is **approximate**: it can return a block ~1000 s (~344 blocks) *before* the requested time — treat it as a nearby anchor, then widen the range. A far-future timestamp does not 404; it clamps to near-head.
+- **Resolve time ranges** with `GET /datasets/tron-mainnet/timestamps/{unix-seconds}/block` — input is Unix **seconds** (divide the ms stream timestamps by 1000 first). Portal `v0.16.5+` resolves millisecond-timestamp chains accurately to the first block at or after the requested second; future timestamps return `404` `not_found` (checked 2026-12-11).
 
 ---
 
 ## MCP Tool Availability
 
-Two Portal MCP tools query Tron natively:
+Portal MCP (live tool list in `sqd://tools`) supports Tron across both dedicated query tools and cross-chain convenience tools (plus schema resource `sqd://schema/tron`):
 
 | Tool | Covers | Notes |
 |---|---|---|
 | `portal_tron_query_logs` | TVM event logs by contract address, `topic0` or an `event` alias (`transfer`, `approval`, `swap`, `mint`, `burn`), and indexed topics `topic1`..`topic3` | `decode: true` returns decoded fields with Base58 addresses; the parent transaction hash is on every row; `include_transaction` attaches type, caller, contract, result, and fee |
 | `portal_tron_query_transactions` | Native TRX transfers (`kind: "transfer"`), TRC-10 transfers (`transfer_asset` with `asset`), contract calls (`trigger_smart_contract` with `contract_addresses`, `method`, or `sighash`), or any contract type (`kind: "all"` with `types`) | `include_logs` and `include_internal_transactions` attach the related records |
+| `portal_get_recent_activity`, `portal_get_wallet_summary`, `portal_get_time_series` | Wallet/network activity summaries and time-series charts on `tron-mainnet` | Handles ms-to-second normalization and adaptive chunking automatically |
+| `portal_resolve_entity` | Resolves Tron tokens from CoinGecko lists | Also supports Solana and EVM tokens |
 
-Both accept addresses in any form (Base58 `T…`, `41`-prefixed hex, `0x` or bare 20-byte hex), default to `tron-mainnet`, take `timeframe`, `from_timestamp`/`to_timestamp`, or block bounds, cap `limit` at 25, and paginate with `cursor`. Dataset-agnostic tools (`portal_list_networks`, `portal_get_network_info`, `portal_get_head`, `portal_debug_resolve_time_to_block`, `portal_debug_query_blocks`) also accept `tron-mainnet`. Use the raw Stream API above for exports, unbounded ranges, or the exact request bodies.
+Tron tools accept addresses in any form (Base58 `T…`, `41`-prefixed hex, `0x` or bare 20-byte hex), default to `tron-mainnet`, take `timeframe`, `from_timestamp`/`to_timestamp`, or block bounds, cap `limit` at 25, and paginate with `cursor`. Dataset-agnostic tools (`portal_list_networks`, `portal_get_network_info`, `portal_get_head`, `portal_debug_resolve_time_to_block`, `portal_debug_query_blocks`) also accept `tron-mainnet`. Use the raw Stream API above for exports, unbounded ranges, or exact request bodies.
 
 Transaction rows carry hex and Base58 addresses, `success`, and `fee_trx`. A native TRX transfer carries `amount_sun` with `amount_trx` decoded from it and `amount_unit: "TRX"`. A TRC-10 transfer carries `asset_amount` as an exact integer in that asset's own base units plus `asset_name`, and no TRX amount, because TRC-10 decimals belong to the asset rather than the chain.
 

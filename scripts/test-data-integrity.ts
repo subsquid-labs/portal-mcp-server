@@ -657,7 +657,7 @@ async function main() {
         toBlock: summary.to_block,
         fields: {
           block: { number: true, timestamp: true },
-          fill: { time: true, fillIndex: true, px: true, sz: true },
+          fill: { time: true, fillIndex: true, px: true, sz: true, crossed: true },
         },
         fills: [{ coin: ['BTC'] }],
       }),
@@ -676,9 +676,10 @@ async function main() {
       const fills = directFills.filter(
         (fill) => fill.time_seconds >= candle.timestamp && fill.time_seconds < candle.timestamp + 60,
       )
+      const takerFills = fills.filter((fill) => fill.crossed === true)
       const prices = fills.map((fill) => parseExactDecimal(fill.px)!).filter(Boolean)
-      const sizes = fills.map((fill) => parseExactDecimal(fill.sz)!).filter(Boolean)
-      const notional = fills.reduce((sum, fill) => {
+      const sizes = takerFills.map((fill) => parseExactDecimal(fill.sz)!).filter(Boolean)
+      const notional = takerFills.reduce((sum, fill) => {
         const price = parseExactDecimal(fill.px)
         const size = parseExactDecimal(fill.sz)
         return price && size ? addExactDecimals(sum, multiplyExactDecimals(price, size)) : sum
@@ -686,7 +687,7 @@ async function main() {
       const baseVolume = sizes.reduce((sum, size) => addExactDecimals(sum, size), EXACT_DECIMAL_ZERO)
       const high = prices.reduce((best, price) => (compareExactDecimals(price, best) > 0 ? price : best), prices[0])
       const low = prices.reduce((best, price) => (compareExactDecimals(price, best) < 0 ? price : best), prices[0])
-      const vwap = divideExactDecimals(notional, baseVolume, 18)
+      const vwap = baseVolume.coefficient > 0n ? divideExactDecimals(notional, baseVolume, 18) : { value: null }
       return {
         timestamp: candle.timestamp,
         open: prices.length ? formatExactDecimal(prices[0]) : null,

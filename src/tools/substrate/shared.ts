@@ -174,12 +174,17 @@ export function flattenSubstrateEvents(
       }
     }
 
+    const buildScopedCallKey = (extrinsicIndex: number | undefined, addressKey: string | undefined) => {
+      if (addressKey === undefined) return undefined
+      return extrinsicIndex !== undefined ? `${extrinsicIndex}:${addressKey}` : `:${addressKey}`
+    }
+
     const callsByAddress = new Map<string, RecordLike>()
     for (const rawCall of block.calls ?? []) {
       const call = decorateSubstrateCall(rawCall)
-      const addressKey = buildCallAddressKey(call.address)
-      if (addressKey !== undefined) {
-        callsByAddress.set(addressKey, call)
+      const scopedKey = buildScopedCallKey(toNumber(call.extrinsicIndex), buildCallAddressKey(call.address))
+      if (scopedKey !== undefined) {
+        callsByAddress.set(scopedKey, call)
       }
     }
 
@@ -187,6 +192,7 @@ export function flattenSubstrateEvents(
       const event = decorateSubstrateEvent(rawEvent)
       const extrinsicIndex = toNumber(event.extrinsicIndex)
       const callAddressKey = buildCallAddressKey(event.callAddress)
+      const scopedCallKey = buildScopedCallKey(extrinsicIndex, callAddressKey)
 
       rows.push({
         ...event,
@@ -196,11 +202,14 @@ export function flattenSubstrateEvents(
         ...(options.include_extrinsic && extrinsicIndex !== undefined
           ? { extrinsic: extrinsicsByIndex.get(extrinsicIndex) }
           : {}),
-        ...(options.include_call && callAddressKey !== undefined ? { call: callsByAddress.get(callAddressKey) } : {}),
+        ...(options.include_call && scopedCallKey !== undefined ? { call: callsByAddress.get(scopedCallKey) } : {}),
         ...(options.include_stack && callAddressKey !== undefined
           ? {
               call_stack: buildParentAddressKeys(event.callAddress)
-                .map((parentKey) => callsByAddress.get(parentKey))
+                .map((parentKey) => {
+                  const scopedParent = buildScopedCallKey(extrinsicIndex, parentKey)
+                  return scopedParent !== undefined ? callsByAddress.get(scopedParent) : undefined
+                })
                 .filter((entry): entry is RecordLike => Boolean(entry)),
             }
           : {}),
@@ -218,9 +227,16 @@ export function flattenSubstrateCalls(
     include_extrinsic: boolean
     include_stack: boolean
     include_events: boolean
+    call_names?: string[]
   },
 ): RecordLike[] {
   const rows: RecordLike[] = []
+  const allowedCallNames = options.call_names?.length ? new Set(options.call_names) : undefined
+
+  const buildScopedCallKey = (extrinsicIndex: number | undefined, addressKey: string | undefined) => {
+    if (addressKey === undefined) return undefined
+    return extrinsicIndex !== undefined ? `${extrinsicIndex}:${addressKey}` : `:${addressKey}`
+  }
 
   for (const rawBlock of blocks) {
     const block = rawBlock as SubstrateBlockRecord
@@ -240,15 +256,18 @@ export function flattenSubstrateCalls(
     const decoratedCalls = (block.calls ?? []).map((call) => decorateSubstrateCall(call))
     const callsByAddress = new Map<string, RecordLike>()
     for (const call of decoratedCalls) {
-      const addressKey = buildCallAddressKey(call.address)
-      if (addressKey !== undefined) {
-        callsByAddress.set(addressKey, call)
+      const scopedKey = buildScopedCallKey(toNumber(call.extrinsicIndex), buildCallAddressKey(call.address))
+      if (scopedKey !== undefined) {
+        callsByAddress.set(scopedKey, call)
       }
     }
 
     const decoratedEvents = (block.events ?? []).map((event) => decorateSubstrateEvent(event))
 
     for (const call of decoratedCalls) {
+      if (allowedCallNames && !allowedCallNames.has(String(call.name ?? ''))) {
+        continue
+      }
       const extrinsicIndex = toNumber(call.extrinsicIndex)
       const callAddressKey = buildCallAddressKey(call.address)
 
@@ -263,18 +282,29 @@ export function flattenSubstrateCalls(
         ...(options.include_stack && callAddressKey !== undefined
           ? {
               call_stack: buildParentAddressKeys(call.address)
-                .map((parentKey) => callsByAddress.get(parentKey))
+                .map((parentKey) => {
+                  const scopedParent = buildScopedCallKey(extrinsicIndex, parentKey)
+                  return scopedParent !== undefined ? callsByAddress.get(scopedParent) : undefined
+                })
                 .filter((entry): entry is RecordLike => Boolean(entry)),
             }
           : {}),
         ...(options.include_subcalls
           ? {
-              subcalls: decoratedCalls.filter((candidate) => isDescendantAddress(candidate.address, call.address)),
+              subcalls: decoratedCalls.filter(
+                (candidate) =>
+                  toNumber(candidate.extrinsicIndex) === extrinsicIndex &&
+                  isDescendantAddress(candidate.address, call.address),
+              ),
             }
           : {}),
         ...(options.include_events
           ? {
-              events: decoratedEvents.filter((event) => buildCallAddressKey(event.callAddress) === callAddressKey),
+              events: decoratedEvents.filter(
+                (event) =>
+                  toNumber(event.extrinsicIndex) === extrinsicIndex &&
+                  buildCallAddressKey(event.callAddress) === callAddressKey,
+              ),
             }
           : {}),
       })
@@ -289,6 +319,15 @@ export function getSubstrateEventIndex(item: RecordLike): number {
 }
 
 export function getSubstrateCallSortKey(item: RecordLike): string {
-  const fromAlias = typeof item.call_address === 'string' ? item.call_address : undefined
-  return fromAlias ?? substrateCallAddressLabel(item.address) ?? String(item.name ?? '')
+  const extrinsicIndex = toNumber(item.extrinsicIndex) ?? toNumber(item.extrinsic_index) ?? 0
+  const paddedExtrinsic = String(extrinsicIndex).padStart(10, '0')
+  const segments = Array.isArray(item.address)
+    ? item.address.map((segment) => String(Number(segment)).padStart(6, '0')).join('.')
+    : typeof item.call_address === 'string' && item.call_address !== 'root'
+      ? item.call_address
+          .split('.')
+          .map((segment) => (/^\d+$/.test(segment) ? segment.padStart(6, '0') : segment))
+          .join('.')
+      : ''
+  return `${paddedExtrinsic}:${segments}`
 }

@@ -230,10 +230,16 @@ function filterTokensByQuery(tokens: CoinGeckoToken[], query: string) {
   return tokens.filter((token) => token.name.toLowerCase() === normalizedName)
 }
 
+const TESTNET_DATASET_SEGMENT =
+  /(?:^|[-_])(sepolia|testnet|holesky|goerli|amoy|mumbai|fuji|alfajores|devnet|hoodi|bartio|chiado|chapel)(?:$|[-_])/
+
 export function getTokenListChainForDataset(dataset: string): string | undefined {
   if (TOKEN_LIST_CHAIN_BY_DATASET[dataset]) return TOKEN_LIST_CHAIN_BY_DATASET[dataset]
 
   const normalized = dataset.toLowerCase()
+  if (TOKEN_LIST_CHAIN_BY_DATASET[normalized]) return TOKEN_LIST_CHAIN_BY_DATASET[normalized]
+  if (TESTNET_DATASET_SEGMENT.test(normalized)) return undefined
+
   if (normalized.startsWith('ethereum-')) return 'ethereum'
   if (normalized.startsWith('base-')) return 'base'
   if (normalized.startsWith('arbitrum-')) return 'arbitrum'

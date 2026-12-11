@@ -1,201 +1,201 @@
 {
-  "version": "0.8.4",
-  "captured_at": "2026-09-02T19:34:26.675Z",
-  "note": "Measured on the v0.8.5 branch across all 31 tools, including portal_evm_query_traces. The previous snapshot was captured at v0.7.9 and no longer matched the indexed network list, Solana instruction rows, or the time-to-block resolver.",
+  "version": "0.8.8",
+  "captured_at": "2026-12-11T11:00:58.128Z",
+  "note": "v0.8.8: include Hyperliquid single-sided volume, fill notional, taker opening bias, and builder fee disclosures",
   "passes": ["cold", "warm"],
   "sample_count": 62,
   "aggregate": {
-    "median_chars": 10861,
-    "p90_chars": 22090,
-    "max_median_chars": 11947,
-    "max_p90_chars": 24299
+    "median_chars": 8932,
+    "p90_chars": 23213,
+    "max_median_chars": 9825,
+    "max_p90_chars": 25534
   },
   "tools": {
     "portal_bitcoin_get_analytics": {
-      "median_chars": 6067,
-      "p95_chars": 6067,
-      "max_median_chars": 6674,
-      "max_p95_chars": 6674
+      "median_chars": 5966,
+      "p95_chars": 5966,
+      "max_median_chars": 6563,
+      "max_p95_chars": 6563
     },
     "portal_bitcoin_query_transactions": {
-      "median_chars": 10637,
-      "p95_chars": 10655,
-      "max_median_chars": 11701,
-      "max_p95_chars": 11721
+      "median_chars": 8244,
+      "p95_chars": 8244,
+      "max_median_chars": 9068,
+      "max_p95_chars": 9068
     },
     "portal_debug_hyperliquid_query_replica_commands": {
-      "median_chars": 9152,
-      "p95_chars": 9152,
-      "max_median_chars": 10067,
-      "max_p95_chars": 10067
+      "median_chars": 10033,
+      "p95_chars": 10034,
+      "max_median_chars": 11036,
+      "max_p95_chars": 11037
     },
     "portal_debug_query_blocks": {
-      "median_chars": 7900,
-      "p95_chars": 7902,
-      "max_median_chars": 8690,
-      "max_p95_chars": 8692
+      "median_chars": 6757,
+      "p95_chars": 6759,
+      "max_median_chars": 7433,
+      "max_p95_chars": 7435
     },
     "portal_debug_resolve_time_to_block": {
-      "median_chars": 4023,
-      "p95_chars": 4023,
-      "max_median_chars": 4425,
-      "max_p95_chars": 4425
+      "median_chars": 3627,
+      "p95_chars": 3627,
+      "max_median_chars": 3990,
+      "max_p95_chars": 3990
     },
     "portal_evm_get_analytics": {
-      "median_chars": 13287,
-      "p95_chars": 13293,
-      "max_median_chars": 14616,
-      "max_p95_chars": 14622
+      "median_chars": 10086,
+      "p95_chars": 10086,
+      "max_median_chars": 11095,
+      "max_p95_chars": 11095
     },
     "portal_evm_get_contract_activity": {
-      "median_chars": 5764,
-      "p95_chars": 5764,
-      "max_median_chars": 6340,
-      "max_p95_chars": 6340
+      "median_chars": 5296,
+      "p95_chars": 5296,
+      "max_median_chars": 5826,
+      "max_p95_chars": 5826
     },
     "portal_evm_get_contract_deployment": {
-      "median_chars": 5997,
-      "p95_chars": 5998,
-      "max_median_chars": 6597,
-      "max_p95_chars": 6598
+      "median_chars": 5491,
+      "p95_chars": 5493,
+      "max_median_chars": 6040,
+      "max_p95_chars": 6042
     },
     "portal_evm_get_ohlc": {
-      "median_chars": 26517,
-      "p95_chars": 26517,
-      "max_median_chars": 29169,
-      "max_p95_chars": 29169
+      "median_chars": 23213,
+      "p95_chars": 23213,
+      "max_median_chars": 25534,
+      "max_p95_chars": 25534
     },
     "portal_evm_query_logs": {
-      "median_chars": 11094,
-      "p95_chars": 11095,
-      "max_median_chars": 12203,
-      "max_p95_chars": 12205
+      "median_chars": 8932,
+      "p95_chars": 8933,
+      "max_median_chars": 9825,
+      "max_p95_chars": 9826
     },
     "portal_evm_query_token_transfers": {
-      "median_chars": 11682,
-      "p95_chars": 11683,
-      "max_median_chars": 12850,
-      "max_p95_chars": 12851
+      "median_chars": 9961,
+      "p95_chars": 9962,
+      "max_median_chars": 10957,
+      "max_p95_chars": 10958
     },
     "portal_evm_query_traces": {
-      "median_chars": 19463,
-      "p95_chars": 19463,
-      "max_median_chars": 21409,
-      "max_p95_chars": 21409
+      "median_chars": 17328,
+      "p95_chars": 17328,
+      "max_median_chars": 19061,
+      "max_p95_chars": 19061
     },
     "portal_evm_query_transactions": {
-      "median_chars": 11359,
-      "p95_chars": 11360,
-      "max_median_chars": 12495,
-      "max_p95_chars": 12496
+      "median_chars": 9188,
+      "p95_chars": 9189,
+      "max_median_chars": 10107,
+      "max_p95_chars": 10108
     },
     "portal_get_head": {
-      "median_chars": 2758,
-      "p95_chars": 2758,
-      "max_median_chars": 3034,
-      "max_p95_chars": 3034
+      "median_chars": 2335,
+      "p95_chars": 2335,
+      "max_median_chars": 2569,
+      "max_p95_chars": 2569
     },
     "portal_get_network_info": {
-      "median_chars": 3885,
-      "p95_chars": 3885,
-      "max_median_chars": 4274,
-      "max_p95_chars": 4274
+      "median_chars": 3475,
+      "p95_chars": 3480,
+      "max_median_chars": 3823,
+      "max_p95_chars": 3828
     },
     "portal_get_recent_activity": {
-      "median_chars": 10861,
-      "p95_chars": 10876,
-      "max_median_chars": 11947,
-      "max_p95_chars": 11964
+      "median_chars": 9081,
+      "p95_chars": 9082,
+      "max_median_chars": 9989,
+      "max_p95_chars": 9990
     },
     "portal_get_time_series": {
-      "median_chars": 14290,
-      "p95_chars": 14293,
-      "max_median_chars": 15719,
-      "max_p95_chars": 15722
+      "median_chars": 10428,
+      "p95_chars": 10430,
+      "max_median_chars": 11471,
+      "max_p95_chars": 11473
     },
     "portal_get_wallet_summary": {
-      "median_chars": 22089,
-      "p95_chars": 22090,
-      "max_median_chars": 24298,
-      "max_p95_chars": 24299
+      "median_chars": 30796,
+      "p95_chars": 30803,
+      "max_median_chars": 33876,
+      "max_p95_chars": 33883
     },
     "portal_hyperliquid_get_analytics": {
-      "median_chars": 23804,
-      "p95_chars": 23857,
-      "max_median_chars": 26184,
-      "max_p95_chars": 26243
+      "median_chars": 26445,
+      "p95_chars": 26455,
+      "max_median_chars": 29090,
+      "max_p95_chars": 29101
     },
     "portal_hyperliquid_get_ohlc": {
-      "median_chars": 18350,
-      "p95_chars": 18350,
-      "max_median_chars": 20185,
-      "max_p95_chars": 20185
+      "median_chars": 16778,
+      "p95_chars": 17227,
+      "max_median_chars": 18456,
+      "max_p95_chars": 18950
     },
     "portal_hyperliquid_query_fills": {
-      "median_chars": 17980,
-      "p95_chars": 17980,
-      "max_median_chars": 19778,
-      "max_p95_chars": 19778
+      "median_chars": 14570,
+      "p95_chars": 14577,
+      "max_median_chars": 16027,
+      "max_p95_chars": 16035
     },
     "portal_list_networks": {
-      "median_chars": 6142,
-      "p95_chars": 6142,
-      "max_median_chars": 6756,
-      "max_p95_chars": 6756
+      "median_chars": 5669,
+      "p95_chars": 5669,
+      "max_median_chars": 6236,
+      "max_p95_chars": 6236
     },
     "portal_resolve_entity": {
-      "median_chars": 4120,
-      "p95_chars": 4120,
-      "max_median_chars": 4532,
-      "max_p95_chars": 4532
+      "median_chars": 3425,
+      "p95_chars": 3425,
+      "max_median_chars": 3768,
+      "max_p95_chars": 3768
     },
     "portal_solana_get_analytics": {
-      "median_chars": 6242,
-      "p95_chars": 6548,
-      "max_median_chars": 6866,
-      "max_p95_chars": 7203
+      "median_chars": 6484,
+      "p95_chars": 6488,
+      "max_median_chars": 7132,
+      "max_p95_chars": 7137
     },
     "portal_solana_query_instructions": {
-      "median_chars": 8976,
-      "p95_chars": 8978,
-      "max_median_chars": 9874,
-      "max_p95_chars": 9876
+      "median_chars": 7323,
+      "p95_chars": 7325,
+      "max_median_chars": 8055,
+      "max_p95_chars": 8058
     },
     "portal_solana_query_transactions": {
-      "median_chars": 11182,
-      "p95_chars": 11182,
-      "max_median_chars": 12300,
-      "max_p95_chars": 12300
+      "median_chars": 8731,
+      "p95_chars": 8734,
+      "max_median_chars": 9604,
+      "max_p95_chars": 9607
     },
     "portal_substrate_get_analytics": {
-      "median_chars": 8535,
-      "p95_chars": 8535,
-      "max_median_chars": 9389,
-      "max_p95_chars": 9389
+      "median_chars": 7986,
+      "p95_chars": 7986,
+      "max_median_chars": 8785,
+      "max_p95_chars": 8785
     },
     "portal_substrate_query_calls": {
-      "median_chars": 27621,
-      "p95_chars": 27621,
-      "max_median_chars": 30383,
-      "max_p95_chars": 30383
+      "median_chars": 26200,
+      "p95_chars": 26201,
+      "max_median_chars": 28820,
+      "max_p95_chars": 28821
     },
     "portal_substrate_query_events": {
-      "median_chars": 10088,
-      "p95_chars": 10088,
-      "max_median_chars": 11097,
-      "max_p95_chars": 11097
+      "median_chars": 8939,
+      "p95_chars": 8939,
+      "max_median_chars": 9833,
+      "max_p95_chars": 9833
     },
     "portal_tron_query_logs": {
-      "median_chars": 12249,
-      "p95_chars": 12249,
-      "max_median_chars": 13474,
-      "max_p95_chars": 13474
+      "median_chars": 9856,
+      "p95_chars": 9856,
+      "max_median_chars": 10842,
+      "max_p95_chars": 10842
     },
     "portal_tron_query_transactions": {
-      "median_chars": 11109,
-      "p95_chars": 11109,
-      "max_median_chars": 12220,
-      "max_p95_chars": 12220
+      "median_chars": 8565,
+      "p95_chars": 8566,
+      "max_median_chars": 9422,
+      "max_p95_chars": 9423
     }
   }
 }

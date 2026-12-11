@@ -93,7 +93,7 @@ const RAW_APP_FIXTURES: Record<string, Record<string, unknown>> = {
       suggestions: ['Retry this request in a moment', 'Use a smaller timeframe'],
     },
     _coverage: { result_complete: false },
-    _pagination: { has_more: false },
+    _pagination: { kind: 'not_applicable' },
     _tool_contract: { name: 'portal_get_wallet_summary' },
   },
 }

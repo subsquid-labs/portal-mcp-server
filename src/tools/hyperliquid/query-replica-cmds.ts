@@ -18,7 +18,12 @@ import {
   buildQueryCoverage,
   buildQueryFreshness,
 } from '../../helpers/result-metadata.js'
-import { type TimestampInput, getTimestampWindowNotices, resolveTimeframeOrBlocks } from '../../helpers/timeframe.js'
+import {
+  type ResolvedBlockWindow,
+  type TimestampInput,
+  getTimestampWindowNotices,
+  resolveTimeframeOrBlocks,
+} from '../../helpers/timeframe.js'
 import { buildExecutionMetadata, buildToolDescription } from '../../helpers/tool-ux.js'
 import { assertHyperliquidDataset, normalizeHyperliquidAddresses } from './dataset-guard.js'
 
@@ -36,6 +41,9 @@ type HyperliquidReplicaRequest = {
   user?: string[]
   vault_address?: string[]
   status?: 'ok' | 'err'
+  from_lookup?: ResolvedBlockWindow['from_lookup']
+  to_lookup?: ResolvedBlockWindow['to_lookup']
+  estimated_timeframe?: ResolvedBlockWindow['estimated_timeframe']
 }
 
 type HyperliquidActionItem = Record<string, unknown> & {
@@ -137,8 +145,6 @@ export function registerQueryHyperliquidReplicaCmdsTool(server: McpServer) {
         : undefined
       let dataset = paginationCursor?.dataset ?? (network ? await resolveDataset(network) : 'hyperliquid-replica-cmds')
       assertHyperliquidDataset('portal_debug_hyperliquid_query_replica_commands', dataset, 'hyperliquidReplicaCmds')
-      const userFilter = normalizeHyperliquidAddresses(user)
-      const vaultFilter = normalizeHyperliquidAddresses(vault_address)
       if (paginationCursor) {
         dataset = paginationCursor.dataset
         timeframe = paginationCursor.request.timeframe
@@ -151,6 +157,8 @@ export function registerQueryHyperliquidReplicaCmdsTool(server: McpServer) {
         vault_address = paginationCursor.request.vault_address
         status = paginationCursor.request.status
       }
+      const userFilter = normalizeHyperliquidAddresses(user)
+      const vaultFilter = normalizeHyperliquidAddresses(vault_address)
 
       // Resolve timeframe or use explicit blocks
       const resolvedBlocks = paginationCursor
@@ -164,6 +172,11 @@ export function registerQueryHyperliquidReplicaCmdsTool(server: McpServer) {
                 : paginationCursor.request.timeframe
                   ? 'timeframe'
                   : 'block_range',
+            ...(paginationCursor.request.from_lookup ? { from_lookup: paginationCursor.request.from_lookup } : {}),
+            ...(paginationCursor.request.to_lookup ? { to_lookup: paginationCursor.request.to_lookup } : {}),
+            ...(paginationCursor.request.estimated_timeframe
+              ? { estimated_timeframe: paginationCursor.request.estimated_timeframe }
+              : {}),
           }
         : await resolveTimeframeOrBlocks({
             dataset,
@@ -267,6 +280,11 @@ export function registerQueryHyperliquidReplicaCmdsTool(server: McpServer) {
                 ...(user ? { user } : {}),
                 ...(vault_address ? { vault_address } : {}),
                 ...(status ? { status } : {}),
+                ...(resolvedBlocks.from_lookup ? { from_lookup: resolvedBlocks.from_lookup } : {}),
+                ...(resolvedBlocks.to_lookup ? { to_lookup: resolvedBlocks.to_lookup } : {}),
+                ...(resolvedBlocks.estimated_timeframe
+                  ? { estimated_timeframe: resolvedBlocks.estimated_timeframe }
+                  : {}),
               },
               window_from_block: resolvedFromBlock,
               window_to_block: endBlock,
@@ -301,7 +319,7 @@ export function registerQueryHyperliquidReplicaCmdsTool(server: McpServer) {
           pagination: buildPaginationInfo(limit, page.pageItems.length, nextCursor),
           ordering: buildChronologicalPageOrdering({
             sortedBy: 'block_number',
-            tieBreakers: ['timestamp', 'user', 'status'],
+            tieBreakers: ['actionIndex', 'user'],
           }),
           freshness,
           coverage,

@@ -270,7 +270,7 @@ export function registerQueryBitcoinTransactionsTool(server: McpServer) {
       const cursorSkip = paginationCursor?.skip_inclusive_block ?? 0
       const fetchLimit = limit + cursorSkip + 1
       let results: unknown[] = []
-      let recentScan: { exhausted: boolean } | undefined
+      let recentScan: { exhausted: boolean; scannedFromBlock?: number } | undefined
       let txidScannedBlocks: number | undefined
 
       if (normalizedTxid) {
@@ -392,8 +392,11 @@ export function registerQueryBitcoinTransactionsTool(server: McpServer) {
           ),
         ])
         results = [...outputFetch.records, ...inputFetch.records]
+        const outputScannedFrom = outputFetch.scan?.scannedFromBlock ?? resolvedFromBlock
+        const inputScannedFrom = inputFetch.scan?.scannedFromBlock ?? resolvedFromBlock
         recentScan = {
           exhausted: (outputFetch.scan?.exhausted ?? true) && (inputFetch.scan?.exhausted ?? true),
+          scannedFromBlock: Math.max(outputScannedFrom, inputScannedFrom),
         }
       } else {
         const query = {
@@ -455,29 +458,39 @@ export function registerQueryBitcoinTransactionsTool(server: McpServer) {
             }
           : undefined,
       )
-      const nextCursor =
-        page.hasMore && page.nextBoundary
-          ? encodeRecentPageCursor<BitcoinTransactionsRequest>({
-              tool: 'portal_bitcoin_query_transactions',
-              dataset,
-              request: {
-                ...(timeframe ? { timeframe } : {}),
-                ...(from_timestamp !== undefined ? { from_timestamp } : {}),
-                ...(to_timestamp !== undefined ? { to_timestamp } : {}),
-                limit,
-                finalized_only,
-                ...(normalizedAddress ? { address: normalizedAddress } : {}),
-                ...(normalizedTxid ? { txid: normalizedTxid } : {}),
-                include_inputs,
-                include_outputs,
-                response_format: effectiveResponseFormat,
-              },
-              window_from_block: resolvedFromBlock,
-              window_to_block: endBlock,
-              page_to_block: page.nextBoundary.page_to_block,
-              skip_inclusive_block: page.nextBoundary.skip_inclusive_block,
-            })
+      const addressScanBounded = Boolean(
+        normalizedAddress && !normalizedTxid && recentScan?.exhausted === false && !page.hasMore,
+      )
+      const nextBoundary = page.hasMore
+        ? page.nextBoundary
+        : addressScanBounded &&
+            recentScan?.scannedFromBlock !== undefined &&
+            recentScan.scannedFromBlock > resolvedFromBlock
+          ? { page_to_block: recentScan.scannedFromBlock - 1, skip_inclusive_block: 0 }
           : undefined
+      const hasMore = page.hasMore || Boolean(nextBoundary)
+      const nextCursor = nextBoundary
+        ? encodeRecentPageCursor<BitcoinTransactionsRequest>({
+            tool: 'portal_bitcoin_query_transactions',
+            dataset,
+            request: {
+              ...(timeframe ? { timeframe } : {}),
+              ...(from_timestamp !== undefined ? { from_timestamp } : {}),
+              ...(to_timestamp !== undefined ? { to_timestamp } : {}),
+              limit,
+              finalized_only,
+              ...(normalizedAddress ? { address: normalizedAddress } : {}),
+              ...(normalizedTxid ? { txid: normalizedTxid } : {}),
+              include_inputs,
+              include_outputs,
+              response_format: effectiveResponseFormat,
+            },
+            window_from_block: resolvedFromBlock,
+            window_to_block: endBlock,
+            page_to_block: nextBoundary.page_to_block,
+            skip_inclusive_block: nextBoundary.skip_inclusive_block,
+          })
+        : undefined
       let pageItems = page.pageItems
       let inlineHydratedBlockCount = 0
       if ((include_inputs || include_outputs) && effectiveResponseFormat !== 'summary' && pageItems.length > 0) {
@@ -604,7 +617,12 @@ export function registerQueryBitcoinTransactionsTool(server: McpServer) {
           `Transaction lookup stopped after scanning ${txidScannedBlocks ?? 0} Bitcoin blocks without a match. Pass from_block/to_block around the target block to search an older window.`,
         )
       }
-      if (nextCursor) notices.push('Older results are available via _pagination.next_cursor.')
+      if (addressScanBounded && recentScan?.scannedFromBlock !== undefined) {
+        notices.push(
+          `Address scan covered blocks ${recentScan.scannedFromBlock}-${pageToBlock} of the requested ${resolvedFromBlock}-${endBlock} (bounded to 2,000 blocks per page). Continue with _pagination.next_cursor to inspect older blocks.`,
+        )
+      }
+      if (nextCursor && !addressScanBounded) notices.push('Older results are available via _pagination.next_cursor.')
       const freshness = buildQueryFreshness({
         finality: finalized_only ? 'finalized' : 'latest',
         headBlockNumber: head.number,
@@ -617,14 +635,14 @@ export function registerQueryBitcoinTransactionsTool(server: McpServer) {
         pageToBlock,
         items: page.pageItems,
         getBlockNumber,
-        hasMore: page.hasMore,
+        hasMore,
         windowComplete: recentScan?.exhausted ?? true,
       })
 
       const message =
         effectiveResponseFormat === 'summary'
-          ? `Summary of ${pageItems.length} Bitcoin transactions${page.hasMore ? ' (latest preview page)' : ''}`
-          : `Retrieved ${pageItems.length} Bitcoin transactions${page.hasMore ? ` from the most recent matching blocks (preview page limited to ${limit})` : ''}`
+          ? `Summary of ${pageItems.length} Bitcoin transactions${hasMore ? ' (latest preview page)' : ''}`
+          : `Retrieved ${pageItems.length} Bitcoin transactions${hasMore ? ` from the most recent matching blocks (preview page limited to ${limit})` : ''}`
 
       return formatResult(formattedData, message, {
         toolName: 'portal_bitcoin_query_transactions',
@@ -647,7 +665,9 @@ export function registerQueryBitcoinTransactionsTool(server: McpServer) {
           normalized_output: true,
           notes: [
             include_inputs || include_outputs
-              ? `Inputs and/or outputs were attached inline for returned transactions by hydrating ${inlineHydratedBlockCount} selected block${inlineHydratedBlockCount === 1 ? '' : 's'}.`
+              ? effectiveResponseFormat === 'summary'
+                ? 'Inline input/output hydration was skipped in summary format.'
+                : `Inputs and/or outputs were attached inline for returned transactions by hydrating ${inlineHydratedBlockCount} selected block${inlineHydratedBlockCount === 1 ? '' : 's'}.`
               : 'Transaction-only Bitcoin view.',
           ],
         }),

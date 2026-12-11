@@ -50,10 +50,12 @@ export function summarizeHyperliquidFees(totals: HyperliquidFeeAccumulator) {
       total_fees: tokenTotals.invalidFees === 0 ? formatExactDecimal(tokenTotals.amount) : null,
     }))
   const usdc = totals.byToken.get('USDC')
-  const usdcTotal =
-    totals.unknownTokenFills === 0 && totals.invalidFeeFills === 0 && totals.byToken.size === 1 && usdc
-      ? Number(formatExactDecimal(usdc.amount))
-      : Number.NaN
+  const hasNonZeroNonUsdc = [...totals.byToken.entries()].some(
+    ([feeToken, tokenTotals]) =>
+      feeToken !== 'USDC' && (tokenTotals.invalidFees > 0 || tokenTotals.amount.coefficient !== 0n),
+  )
+  const canComputeUsd = totals.unknownTokenFills === 0 && totals.invalidFeeFills === 0 && !hasNonZeroNonUsdc
+  const usdcTotal = canComputeUsd ? (usdc ? Number(formatExactDecimal(usdc.amount)) : 0) : Number.NaN
   const usdTotal = Number.isFinite(usdcTotal) ? Number.parseFloat(usdcTotal.toFixed(2)) : null
 
   return {
@@ -63,5 +65,65 @@ export function summarizeHyperliquidFees(totals: HyperliquidFeeAccumulator) {
     unknown_fee_token_fills: totals.unknownTokenFills,
     invalid_fee_fills: totals.invalidFeeFills,
     ...(usdTotal === null ? { fee_notice: HYPERLIQUID_FEE_NOTICE } : {}),
+  }
+}
+
+export type HyperliquidBuilderFeeAccumulator = HyperliquidFeeAccumulator & {
+  presentFills: number
+  nonZeroFills: number
+}
+
+export function createHyperliquidBuilderFeeAccumulator(): HyperliquidBuilderFeeAccumulator {
+  return {
+    ...createHyperliquidFeeAccumulator(),
+    presentFills: 0,
+    nonZeroFills: 0,
+  }
+}
+
+export function accumulateHyperliquidBuilderFee(
+  totals: HyperliquidBuilderFeeAccumulator,
+  fill: Record<string, unknown>,
+): void {
+  if (fill.builderFee === undefined || fill.builderFee === null) return
+  if (typeof fill.builderFee === 'string' && fill.builderFee.trim() === '') return
+  totals.presentFills += 1
+  const token = typeof fill.feeToken === 'string' && fill.feeToken.trim() !== '' ? fill.feeToken : undefined
+  const amount = parseExactDecimal(fill.builderFee)
+  if (!amount) {
+    totals.invalidFeeFills += 1
+  } else if (amount.coefficient !== 0n) {
+    totals.nonZeroFills += 1
+  }
+  if (token === undefined) {
+    totals.unknownTokenFills += 1
+    return
+  }
+
+  let tokenTotals = totals.byToken.get(token)
+  if (!tokenTotals) {
+    tokenTotals = { amount: EXACT_DECIMAL_ZERO, invalidFees: 0 }
+    totals.byToken.set(token, tokenTotals)
+  }
+  if (amount) tokenTotals.amount = addExactDecimals(tokenTotals.amount, amount)
+  else tokenTotals.invalidFees += 1
+}
+
+export function summarizeHyperliquidBuilderFees(totals: HyperliquidBuilderFeeAccumulator) {
+  if (totals.presentFills === 0) {
+    return {
+      builder_fees_usd: 0 as number | null,
+      builder_fees_status: 'available' as 'available' | 'unavailable',
+      builder_fees_by_token: [] as Array<{ fee_token: string; total_fees: string | null }>,
+      builder_fee_fills: 0,
+    }
+  }
+
+  const summary = summarizeHyperliquidFees(totals)
+  return {
+    builder_fees_usd: summary.total_fees_usd,
+    builder_fees_status: summary.fees_status,
+    builder_fees_by_token: summary.fees_by_token,
+    builder_fee_fills: totals.nonZeroFills,
   }
 }

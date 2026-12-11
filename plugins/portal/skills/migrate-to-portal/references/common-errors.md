@@ -6,7 +6,7 @@ Each entry maps back to a step in `evm-migration.md` or `solana-migration.md`.
 
 ## Squids still on the v2 gateway
 
-Self-hosted v2 gateway calls have needed an API key since 2026-05-19 12:00 UTC ([announcement](https://docs.sqd.dev/announcements/gateway-api-keys)); SQD Cloud injects the key itself. Migrating to Portal removes the requirement. `v2-auth.md` is the path for an EVM squid that stays on v2 for now. The Solana v2 gateway has kept only the last 30 days of data since 2026-06-01 and is scheduled for removal, so a Solana squid that hits these errors migrates.
+**All `v2.archive.subsquid.io` gateways shut down permanently on January 10, 2027 at 12:00 UTC** ([announcement](https://docs.sqd.dev/announcements/v2-gateway-retirement)) — affecting **both SQD Cloud and self-hosted squids, even with a gateway API key**. Self-hosted v2 calls have also needed an API key since 2026-05-19 12:00 UTC ([announcement](https://docs.sqd.dev/announcements/gateway-api-keys)). Migrating to Portal removes the v2 dependency completely. `v2-auth.md` is strictly a temporary bridge until January 10, 2027 for an EVM squid; Solana's v2 gateway has kept only 30 days of data since 2026-06-01 and shuts down with the rest.
 
 ### `TS2353: 'apiKey' does not exist in type 'GatewaySettings'`
 
@@ -284,6 +284,36 @@ The HTTP client spent its retry budget. `@subsquid/evm-stream` before 0.1.4 capp
 })
 ```
 
+### `Property 'transactHot2' is missing in type 'TypeormDatabase'` or `AssertionError: blocks must form a continues chain`
+
+The first at `tsc` on `run(dataSource, db, ...)`, the second on the first batch at run time.
+
+**Cause:** `@subsquid/typeorm-store` older than 1.7.0, kept by the lockfile. Before 1.3.0 it has no `transactHot2()`; 1.3.0 to 1.6.x require consecutive block heights, while `run()` passes only blocks with data.
+
+**Fix:** `npm i @subsquid/typeorm-store@^1.7.0`.
+
+### `Unable to process fork` right after the switch
+
+**Cause:** `@subsquid/batch-processor` 1.1.0 and earlier give up when the hot blocks `evm-processor` stored were orphaned and Portal's `previousBlocks` slice does not reach the common ancestor. The database is intact.
+
+**Fix:** upgrade `@subsquid/batch-processor` to 1.1.1 or later and restart.
+
+### The squid exits on an RPC `429` or `5xx` from a contract call
+
+**Cause:** `new RpcClient({url})` defaults to `retryAttempts: 0` and no timeout; `evm-processor` retried indefinitely with a 30-second timeout.
+
+**Fix:** the `RpcClient` options in `evm-migration.md` Step 6.
+
+### RPC or fallback source delivers blocks but no logs or transactions
+
+**Cause:** up to `@subsquid/squid-sdk` 0.7.2 the RPC source compares `where` values case-sensitively; RPC nodes return lowercase hex, so a checksummed address matches nothing. Portal and `evm-processor` were case-insensitive.
+
+**Fix:** upgrade `@subsquid/squid-sdk` to 0.8.0 or later, or lowercase addresses, topics and sighashes in `where`.
+
+### A fallback source stays at the Portal head and never switches to RPC (or throws on concurrent streams)
+
+On a dataset with `"real_time": false`, `@subsquid/squid-sdk` `0.7.2` treated Portal's empty polls as progress. **Fix:** upgrade `@subsquid/squid-sdk` to `0.9.x` (checked `0.9.1` on 2026-12-11 via `npm view @subsquid/squid-sdk version`; fails over a lost Portal in ~13 s, enforces `switchUpProbationMs`, and tracks `sqd_fallback_source_refusals`). Note that since `0.8.0` a fallback source throws if a second stream is opened while the first is still running — build one fallback source per concurrent stream (`run()` closes each stream automatically).
+
 ### Hot-block rollbacks crash the store
 
 Missing `supportHotBlocks: true` on the database constructor.
@@ -308,7 +338,8 @@ export type Context<Store> = BaseDataHandlerContext<BlockData, Store> & {
   _chain: { client: RpcClient }
 }
 
-const rpcClient = new RpcClient({ url: process.env.RPC_URL!, rateLimit: 100 })
+// full options (retries, timeout, batching): evm-migration.md Step 6
+const rpcClient = new RpcClient({ url: process.env.RPC_URL!, /* ...Step 6 options */ })
 
 run(dataSource, db, async (raw) => {
   const ctx: Context<Store> = {
@@ -472,7 +503,7 @@ run(dataSource, db, async (raw) => {
 
 Same pattern as the EVM RPC-client step.
 
-For RPC as a second **data source** rather than for handler reads, `@subsquid/squid-sdk` (0.7.0 on 2026-11-11) has `SolanaFallbackDataSourceBuilder` (`@subsquid/squid-sdk/solana/fallback`) and `EvmFallbackDataSourceBuilder` (`@subsquid/squid-sdk/evm/fallback`): an ordered list of Portal and RPC sources that fails over when the active one errors or hangs. See the [fallback reference](https://docs.sqd.dev/en/sdk/squid-sdk/evm/reference/evm-fallback).
+For RPC as a second **data source** rather than for handler reads, `@subsquid/squid-sdk` (0.8.0 or later) has `SolanaFallbackDataSourceBuilder` (`@subsquid/squid-sdk/solana/fallback`) and `EvmFallbackDataSourceBuilder` (`@subsquid/squid-sdk/evm/fallback`): an ordered list of Portal and RPC sources that fails over when the active one errors or hangs. See the [fallback reference](https://docs.sqd.dev/en/sdk/squid-sdk/evm/reference/evm-fallback).
 
 ### `@subsquid/borsh` typed decoders fail after the upgrade
 

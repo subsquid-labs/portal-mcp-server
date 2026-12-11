@@ -4,13 +4,26 @@ import { z } from 'zod'
 import { resolveDataset, validateBlockRange } from '../../cache/datasets.js'
 import { buildTableDescriptor } from '../../helpers/chart-metadata.js'
 import { ActionableError } from '../../helpers/errors.js'
+import {
+  EXACT_DECIMAL_ZERO,
+  type ExactDecimal,
+  addExactDecimals,
+  compareExactDecimals,
+  formatExactDecimal,
+  multiplyExactDecimals,
+  parseExactDecimal,
+} from '../../helpers/exact-decimal.js'
 import { formatNumber, formatPct, formatResult, formatUSD, shortenAddress } from '../../helpers/format.js'
 import { hashString53 } from '../../helpers/hash.js'
 import {
   HYPERLIQUID_FEE_NOTICE,
+  type HyperliquidBuilderFeeAccumulator,
   type HyperliquidFeeAccumulator,
+  accumulateHyperliquidBuilderFee,
   accumulateHyperliquidFee,
+  createHyperliquidBuilderFeeAccumulator,
   createHyperliquidFeeAccumulator,
+  summarizeHyperliquidBuilderFees,
   summarizeHyperliquidFees,
 } from '../../helpers/hyperliquid-fees.js'
 import { registerPortalTool } from '../../helpers/mcp-registration.js'
@@ -45,6 +58,14 @@ function toSeconds(ts: number): number {
   return ts
 }
 
+function compareStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+function exactToRoundedUsd(value: ExactDecimal): number {
+  return parseFloat(Number(formatExactDecimal(value)).toFixed(2))
+}
+
 const TOP_COINS = ['BTC', 'ETH', 'SOL', 'HYPE']
 const MAX_VOLUME_COINS = 12
 const MAX_TOP_TRADERS = 8
@@ -56,14 +77,33 @@ const FAST_MODE_COMPLETE_WINDOW_BLOCKS = 250000
 const HYPERLIQUID_ANALYTICS_FAST_INITIAL_CHUNK_SIZE = 20_000
 type HyperliquidCoinTotals = {
   fills: number
+  takerFills: number
+  makerFills: number
+  unknownCrossedFills: number
   volume: number
+  marketVolume: number
+  exactVolume: ExactDecimal
+  exactMarketVolume: ExactDecimal
   traders: Set<number>
   pnl: number
+  exactPnl: ExactDecimal
   fees: HyperliquidFeeAccumulator
+  builderFees: HyperliquidBuilderFeeAccumulator
   longs: number
   shorts: number
+  takerOpenLongVolume: number
+  takerOpenShortVolume: number
   liquidations: null
   liqVolume: null
+}
+
+type HyperliquidTraderTotals = {
+  fills: number
+  volume: number
+  pnl: number
+  exactVolume: ExactDecimal
+  exactPnl: ExactDecimal
+  coins: Set<string>
 }
 
 export type HyperliquidFillTotals = {
@@ -71,10 +111,17 @@ export type HyperliquidFillTotals = {
   allCoins: Set<string>
   dirCounts: Record<string, number>
   coinData: Map<string, HyperliquidCoinTotals>
-  traderData: Map<string, { fills: number; volume: number; pnl: number; coins: Set<string> }>
+  traderData: Map<string, HyperliquidTraderTotals>
   totalFills: number
+  takerFills: number
+  makerFills: number
+  unknownCrossedFills: number
   totalVolume: number
+  marketVolume: number
+  takerOpenLongVolume: number
+  takerOpenShortVolume: number
   fees: HyperliquidFeeAccumulator
+  builderFees: HyperliquidBuilderFeeAccumulator
   totalPnl: number
   liquidationCount: null
   liquidationVolume: null
@@ -88,8 +135,15 @@ export function createFillAccumulator(): HyperliquidFillTotals {
     coinData: new Map(),
     traderData: new Map(),
     totalFills: 0,
+    takerFills: 0,
+    makerFills: 0,
+    unknownCrossedFills: 0,
     totalVolume: 0,
+    marketVolume: 0,
+    takerOpenLongVolume: 0,
+    takerOpenShortVolume: 0,
     fees: createHyperliquidFeeAccumulator(),
+    builderFees: createHyperliquidBuilderFeeAccumulator(),
     totalPnl: 0,
     liquidationCount: null,
     liquidationVolume: null,
@@ -99,15 +153,31 @@ export function createFillAccumulator(): HyperliquidFillTotals {
 export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<string, unknown>): void {
   const userKey = typeof fill.user === 'string' ? fill.user : undefined
   const coinKey = typeof fill.coin === 'string' ? fill.coin : 'unknown'
+  const exactPrice = parseExactDecimal(fill.px)
+  const exactSize = parseExactDecimal(fill.sz)
+  const exactNotional = exactPrice && exactSize ? multiplyExactDecimals(exactPrice, exactSize) : EXACT_DECIMAL_ZERO
+  const exactPnl = parseExactDecimal(fill.closedPnl) ?? EXACT_DECIMAL_ZERO
   const notional = Number(fill.px || 0) * Number(fill.sz || 0)
   const pnl = Number(fill.closedPnl || 0)
   const direction = typeof fill.dir === 'string' ? fill.dir : 'Unknown'
+  const crossed = typeof fill.crossed === 'boolean' ? fill.crossed : undefined
 
   totals.totalFills += 1
+  if (crossed === true) {
+    totals.takerFills += 1
+    totals.marketVolume += notional
+    if (direction === 'Open Long') totals.takerOpenLongVolume += notional
+    if (direction === 'Open Short') totals.takerOpenShortVolume += notional
+  } else if (crossed === false) {
+    totals.makerFills += 1
+  } else {
+    totals.unknownCrossedFills += 1
+  }
   if (userKey) totals.traders.add(hashString53(userKey))
   if (coinKey) totals.allCoins.add(coinKey)
   totals.totalVolume += notional
   accumulateHyperliquidFee(totals.fees, fill)
+  accumulateHyperliquidBuilderFee(totals.builderFees, fill)
   totals.totalPnl += pnl
   totals.dirCounts[direction] = (totals.dirCounts[direction] || 0) + 1
 
@@ -115,42 +185,104 @@ export function accumulateFill(totals: HyperliquidFillTotals, fill: Record<strin
   if (!cd) {
     cd = {
       fills: 0,
+      takerFills: 0,
+      makerFills: 0,
+      unknownCrossedFills: 0,
       volume: 0,
+      marketVolume: 0,
+      exactVolume: EXACT_DECIMAL_ZERO,
+      exactMarketVolume: EXACT_DECIMAL_ZERO,
       traders: new Set<number>(),
       pnl: 0,
+      exactPnl: EXACT_DECIMAL_ZERO,
       fees: createHyperliquidFeeAccumulator(),
+      builderFees: createHyperliquidBuilderFeeAccumulator(),
       longs: 0,
       shorts: 0,
+      takerOpenLongVolume: 0,
+      takerOpenShortVolume: 0,
       liquidations: null,
       liqVolume: null,
     }
     totals.coinData.set(coinKey, cd)
   }
   cd.fills += 1
+  if (crossed === true) {
+    cd.takerFills += 1
+    cd.marketVolume += notional
+    cd.exactMarketVolume = addExactDecimals(cd.exactMarketVolume, exactNotional)
+    if (direction === 'Open Long') cd.takerOpenLongVolume += notional
+    if (direction === 'Open Short') cd.takerOpenShortVolume += notional
+  } else if (crossed === false) {
+    cd.makerFills += 1
+  } else {
+    cd.unknownCrossedFills += 1
+  }
   cd.volume += notional
+  cd.exactVolume = addExactDecimals(cd.exactVolume, exactNotional)
   if (userKey) cd.traders.add(hashString53(userKey))
   cd.pnl += pnl
+  cd.exactPnl = addExactDecimals(cd.exactPnl, exactPnl)
   accumulateHyperliquidFee(cd.fees, fill)
+  accumulateHyperliquidBuilderFee(cd.builderFees, fill)
   if (direction === 'Open Long') cd.longs += 1
   if (direction === 'Open Short') cd.shorts += 1
 
   if (userKey) {
     let td = totals.traderData.get(userKey)
     if (!td) {
-      td = { fills: 0, volume: 0, pnl: 0, coins: new Set() }
+      td = {
+        fills: 0,
+        volume: 0,
+        pnl: 0,
+        exactVolume: EXACT_DECIMAL_ZERO,
+        exactPnl: EXACT_DECIMAL_ZERO,
+        coins: new Set(),
+      }
       totals.traderData.set(userKey, td)
     }
     td.fills += 1
     td.volume += notional
     td.pnl += pnl
+    td.exactVolume = addExactDecimals(td.exactVolume, exactNotional)
+    td.exactPnl = addExactDecimals(td.exactPnl, exactPnl)
     if (coinKey) td.coins.add(coinKey)
   }
 }
 
 const LIQUIDATION_NOTICE =
-  'Liquidation counts and volume are unavailable because Portal fills do not expose liquidation markers. Position flips are not evidence of liquidation.'
-const FILL_VOLUME_NOTICE =
-  'Volume is per-account fill notional. Both counterparties may appear, so this sum is not deduplicated market trading volume.'
+  'Liquidation counts and volume are unavailable because Portal fills omit Hyperliquid liquidation metadata; market liquidations cannot be distinguished from ordinary closes (only backstop liquidations appear in dir), and position flips are not liquidations.'
+const MARKET_VOLUME_NOTICE =
+  "Market volume (total_volume_usd and volume_by_coin.volume_usd) is deduplicated single-sided taker trade volume (crossed=true). Per-account fill notional across both counterparties is reported separately in total_fill_notional_usd, and top_traders_by_volume sums each trader's own maker and taker fills."
+const MISSING_CROSSED_VOLUME_NOTICE =
+  'Single-sided market volume is unavailable because one or more fills omitted the crossed flag. Per-account fill notional across all rows is reported in total_fill_notional_usd.'
+const LONG_SHORT_NOTICE =
+  'long_short_ratio measures taker opening USD notional (Open Long vs Open Short where crossed=true), not open interest or total net positioning. Unweighted open-fill counts across all rows are reported in open_fill_count_ratio.'
+const TIMESTAMP_INCLUSIVE_NOTICE =
+  'Explicit timestamp bounds are inclusive of the start and end second ([from_timestamp, to_timestamp]); subtract 1 second from to_timestamp for a half-open window.'
+
+function computeTakerOpeningBias(longNotional: number, shortNotional: number, crossedAvailable: boolean) {
+  if (!crossedAvailable) {
+    return {
+      ratio: null as number | null,
+      label: 'Unavailable',
+      basis: 'unavailable_missing_crossed' as const,
+    }
+  }
+  if (longNotional === 0 && shortNotional === 0) {
+    return {
+      ratio: null as number | null,
+      label: 'No opening fills',
+      basis: 'taker_opening_notional' as const,
+    }
+  }
+  const rawRatio = shortNotional > 0 ? longNotional / shortNotional : null
+  return {
+    ratio: rawRatio === null ? null : parseFloat(rawRatio.toFixed(3)),
+    label: rawRatio === null || rawRatio > 1.05 ? 'Long-biased' : rawRatio < 0.95 ? 'Short-biased' : 'Balanced',
+    basis: 'taker_opening_notional' as const,
+  }
+}
 
 const HYPERLIQUID_ANALYTICS_DEEP_INITIAL_CHUNK_SIZE = 40_000
 const HYPERLIQUID_ANALYTICS_CACHE_TTL_MS = 30_000
@@ -262,18 +394,27 @@ function formatHyperliquidAnalyticsResponse(response: Record<string, any>, respo
     ? {
         mode: response.overview.mode,
         total_fills: response.overview.total_fills,
+        matched_trades: response.overview.matched_trades,
         unique_traders: response.overview.unique_traders,
         unique_coins: response.overview.unique_coins,
         total_volume_usd: response.overview.total_volume_usd,
+        volume_basis: response.overview.volume_basis,
+        total_fill_notional_usd: response.overview.total_fill_notional_usd,
         total_fees_usd: response.overview.total_fees_usd,
         fees_status: response.overview.fees_status,
         fees_by_token: response.overview.fees_by_token,
         unknown_fee_token_fills: response.overview.unknown_fee_token_fills,
         invalid_fee_fills: response.overview.invalid_fee_fills,
         ...(response.overview.fee_notice ? { fee_notice: response.overview.fee_notice } : {}),
+        builder_fees_usd: response.overview.builder_fees_usd,
+        builder_fees_status: response.overview.builder_fees_status,
+        builder_fees_by_token: response.overview.builder_fees_by_token,
+        builder_fee_fills: response.overview.builder_fee_fills,
         total_realized_pnl: response.overview.total_realized_pnl,
         long_short_ratio: response.overview.long_short_ratio,
         long_short_label: response.overview.long_short_label,
+        long_short_basis: response.overview.long_short_basis,
+        open_fill_count_ratio: response.overview.open_fill_count_ratio,
       }
     : undefined
 
@@ -292,7 +433,9 @@ function formatHyperliquidAnalyticsResponse(response: Record<string, any>, respo
         rank: item.rank,
         coin: item.coin,
         volume_usd: item.volume_usd,
+        fill_notional_usd: item.fill_notional_usd,
         fill_count: item.fill_count,
+        matched_trades: item.matched_trades,
         unique_traders: item.unique_traders,
         realized_pnl: item.realized_pnl,
         fees_usd: item.fees_usd,
@@ -300,6 +443,8 @@ function formatHyperliquidAnalyticsResponse(response: Record<string, any>, respo
         fees_by_token: item.fees_by_token,
         unknown_fee_token_fills: item.unknown_fee_token_fills,
         invalid_fee_fills: item.invalid_fee_fills,
+        builder_fees_usd: item.builder_fees_usd,
+        builder_fee_fills: item.builder_fee_fills,
       }))
     : undefined
 
@@ -360,7 +505,7 @@ function decorateHyperliquidAnalyticsPresentation(response: Record<string, any>)
         dataKey: 'volume_by_coin',
         rowCount: response.volume_by_coin.length,
         title: 'Volume by coin',
-        subtitle: 'Ranked by notional USD volume',
+        subtitle: 'Ranked by single-sided market USD volume (crossed=true)',
         keyField: 'coin',
         defaultSort: { key: 'rank', direction: 'asc' },
         dense: true,
@@ -382,7 +527,7 @@ function decorateHyperliquidAnalyticsPresentation(response: Record<string, any>)
         dataKey: 'top_traders_by_volume',
         rowCount: response.top_traders_by_volume.length,
         title: 'Top traders by volume',
-        subtitle: 'Ranked by notional USD volume',
+        subtitle: 'Ranked by per-trader fill notional USD volume',
         keyField: 'user',
         defaultSort: { key: 'rank', direction: 'asc' },
         dense: true,
@@ -485,7 +630,7 @@ function decorateHyperliquidAnalyticsPresentation(response: Record<string, any>)
       }),
       buildMetricCard({
         id: 'total-volume',
-        label: 'Volume',
+        label: 'Market volume',
         value_path: 'overview.total_volume_usd',
         format: 'currency_usd',
         unit: 'USD',
@@ -498,7 +643,7 @@ function decorateHyperliquidAnalyticsPresentation(response: Record<string, any>)
               id: 'coin-volume-bars',
               kind: 'ranked_bars_panel',
               title: 'Volume by coin',
-              subtitle: 'Horizontal ranking by notional USD volume.',
+              subtitle: 'Horizontal ranking by single-sided market USD volume.',
               data_key: 'volume_by_coin',
               category_key: 'coin',
               value_key: 'volume_usd',
@@ -749,6 +894,10 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
         // Single-pass aggregation, in a shape a unit test can drive directly.
         const totals = createFillAccumulator()
         const { traders, allCoins, dirCounts, coinData, traderData } = totals
+        const windowFromTs =
+          resolvedWindow.range_kind === 'timestamp_range' ? resolvedWindow.from_lookup?.timestamp : undefined
+        const windowToTs =
+          resolvedWindow.range_kind === 'timestamp_range' ? resolvedWindow.to_lookup?.timestamp : undefined
 
         const { chunksFetched, chunkSizeReduced } = await visitHyperliquidFillBlocks({
           dataset,
@@ -761,8 +910,11 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
             px: true,
             sz: true,
             dir: true,
+            time: true,
+            crossed: true,
             fee: true,
             feeToken: true,
+            builderFee: true,
             closedPnl: true,
           },
           initialChunkSize: Math.min(
@@ -776,92 +928,127 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
           onBlock: (block) => {
             const fills = block.fills || []
             for (let index = 0; index < fills.length; index += 1) {
-              accumulateFill(totals, fills[index])
+              const fill = fills[index]
+              if (
+                (windowFromTs !== undefined || windowToTs !== undefined) &&
+                fill.time !== undefined &&
+                fill.time !== null
+              ) {
+                const fillSeconds = toSeconds(Number(fill.time))
+                if (Number.isFinite(fillSeconds) && fillSeconds > 0) {
+                  if (windowFromTs !== undefined && fillSeconds < windowFromTs) continue
+                  if (windowToTs !== undefined && fillSeconds > windowToTs) continue
+                }
+              }
+              accumulateFill(totals, fill)
             }
           },
         })
 
-        const { totalFills, totalVolume, totalPnl } = totals
+        const { totalFills, totalVolume, marketVolume, takerFills, unknownCrossedFills, totalPnl } = totals
+        const crossedAvailable = unknownCrossedFills === 0
         const fees = summarizeHyperliquidFees(totals.fees)
+        const builderFees = summarizeHyperliquidBuilderFees(totals.builderFees)
 
         if (totalFills === 0) {
           throw new Error('No Hyperliquid fills found for the specified filters')
         }
 
+        const shareDenominator = crossedAvailable ? marketVolume : totalVolume
         const volumeByCoin = Array.from(coinData.entries())
           .map(([c, d]) => {
             const coinFees = summarizeHyperliquidFees(d.fees)
+            const coinBuilderFees = summarizeHyperliquidBuilderFees(d.builderFees)
+            const coinCrossedAvailable = d.unknownCrossedFills === 0
+            const coinBias = computeTakerOpeningBias(
+              d.takerOpenLongVolume,
+              d.takerOpenShortVolume,
+              coinCrossedAvailable,
+            )
             return {
+              _sortVolume: coinCrossedAvailable ? d.exactMarketVolume : d.exactVolume,
               coin: c,
               fill_count: d.fills,
-              volume_usd: parseFloat(d.volume.toFixed(2)),
+              matched_trades: coinCrossedAvailable ? d.takerFills : null,
+              volume_usd: coinCrossedAvailable ? exactToRoundedUsd(d.exactMarketVolume) : null,
+              fill_notional_usd: exactToRoundedUsd(d.exactVolume),
               unique_traders: d.traders.size,
-              realized_pnl: parseFloat(d.pnl.toFixed(2)),
+              realized_pnl: exactToRoundedUsd(d.exactPnl),
               fees_usd: coinFees.total_fees_usd,
               fees_status: coinFees.fees_status,
               fees_by_token: coinFees.fees_by_token,
               unknown_fee_token_fills: coinFees.unknown_fee_token_fills,
               invalid_fee_fills: coinFees.invalid_fee_fills,
-              long_short_ratio: d.shorts > 0 ? parseFloat((d.longs / d.shorts).toFixed(3)) : null,
+              ...coinBuilderFees,
+              long_short_ratio: coinBias.ratio,
+              long_short_label: coinBias.label,
+              open_fill_count_ratio: d.shorts > 0 ? parseFloat((d.longs / d.shorts).toFixed(3)) : null,
               liquidation_count: d.liquidations,
               liquidation_volume_usd: null,
             }
           })
-          .sort((a, b) => b.volume_usd - a.volume_usd)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            volume_formatted: formatUSD(item.volume_usd),
-            market_share: formatPct((item.volume_usd / totalVolume) * 100),
-            pnl_formatted: (item.realized_pnl >= 0 ? '+' : '') + formatUSD(item.realized_pnl),
-          }))
+          .sort((a, b) => compareExactDecimals(b._sortVolume, a._sortVolume) || compareStrings(a.coin, b.coin))
+          .map(({ _sortVolume: _, ...item }, i) => {
+            const basisVolume = item.volume_usd ?? item.fill_notional_usd
+            return {
+              rank: i + 1,
+              ...item,
+              volume_formatted: item.volume_usd === null ? 'Unavailable' : formatUSD(item.volume_usd),
+              fill_notional_formatted: formatUSD(item.fill_notional_usd),
+              market_share: shareDenominator > 0 ? formatPct((basisVolume / shareDenominator) * 100) : '0.0%',
+              pnl_formatted: (item.realized_pnl >= 0 ? '+' : '') + formatUSD(item.realized_pnl),
+            }
+          })
 
         const topTraders = Array.from(traderData.entries())
-          .map(([user, d]) => ({
-            user,
-            fill_count: d.fills,
-            volume_usd: parseFloat(d.volume.toFixed(2)),
-            realized_pnl: parseFloat(d.pnl.toFixed(2)),
-            coins_traded: d.coins.size,
-          }))
-          .sort((a, b) => b.volume_usd - a.volume_usd)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            user_short: shortenAddress(item.user),
-            volume_formatted: formatUSD(item.volume_usd),
-            pnl_formatted: (item.realized_pnl >= 0 ? '+' : '') + formatUSD(item.realized_pnl),
-          }))
+          .sort((a, b) => compareExactDecimals(b[1].exactVolume, a[1].exactVolume) || compareStrings(a[0], b[0]))
+          .map(([user, d], i) => {
+            const volume_usd = exactToRoundedUsd(d.exactVolume)
+            const realized_pnl = exactToRoundedUsd(d.exactPnl)
+            return {
+              rank: i + 1,
+              user,
+              fill_count: d.fills,
+              volume_usd,
+              realized_pnl,
+              coins_traded: d.coins.size,
+              user_short: shortenAddress(user),
+              volume_formatted: formatUSD(volume_usd),
+              pnl_formatted: (realized_pnl >= 0 ? '+' : '') + formatUSD(realized_pnl),
+            }
+          })
 
         const topWinners = Array.from(traderData.entries())
-          .filter(([, trader]) => trader.pnl > 0)
-          .map(([user, d]) => ({
-            user,
-            realized_pnl: parseFloat(d.pnl.toFixed(2)),
-            volume_usd: parseFloat(d.volume.toFixed(2)),
-          }))
-          .sort((a, b) => b.realized_pnl - a.realized_pnl)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            user_short: shortenAddress(item.user),
-            pnl_formatted: '+' + formatUSD(item.realized_pnl),
-          }))
+          .filter(([, trader]) => trader.exactPnl.coefficient > 0n)
+          .sort((a, b) => compareExactDecimals(b[1].exactPnl, a[1].exactPnl) || compareStrings(a[0], b[0]))
+          .map(([user, d], i) => {
+            const realized_pnl = exactToRoundedUsd(d.exactPnl)
+            const volume_usd = exactToRoundedUsd(d.exactVolume)
+            return {
+              rank: i + 1,
+              user,
+              realized_pnl,
+              volume_usd,
+              user_short: shortenAddress(user),
+              pnl_formatted: '+' + formatUSD(realized_pnl),
+            }
+          })
 
         const topLosers = Array.from(traderData.entries())
-          .filter(([, trader]) => trader.pnl < 0)
-          .map(([user, d]) => ({
-            user,
-            realized_pnl: parseFloat(d.pnl.toFixed(2)),
-            volume_usd: parseFloat(d.volume.toFixed(2)),
-          }))
-          .sort((a, b) => a.realized_pnl - b.realized_pnl)
-          .map((item, i) => ({
-            rank: i + 1,
-            ...item,
-            user_short: shortenAddress(item.user),
-            pnl_formatted: formatUSD(item.realized_pnl),
-          }))
+          .filter(([, trader]) => trader.exactPnl.coefficient < 0n)
+          .sort((a, b) => compareExactDecimals(a[1].exactPnl, b[1].exactPnl) || compareStrings(a[0], b[0]))
+          .map(([user, d], i) => {
+            const realized_pnl = exactToRoundedUsd(d.exactPnl)
+            const volume_usd = exactToRoundedUsd(d.exactVolume)
+            return {
+              rank: i + 1,
+              user,
+              realized_pnl,
+              volume_usd,
+              user_short: shortenAddress(user),
+              pnl_formatted: formatUSD(realized_pnl),
+            }
+          })
 
         const volumePageSize = Math.min(section_limit ?? MAX_VOLUME_COINS, MAX_VOLUME_COINS)
         const traderPageSize = Math.min(section_limit ?? MAX_TOP_TRADERS, MAX_TOP_TRADERS)
@@ -909,35 +1096,44 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
 
         const openLongs = dirCounts['Open Long'] || 0
         const openShorts = dirCounts['Open Short'] || 0
-        const lsRatio = openShorts > 0 ? openLongs / openShorts : null
+        const openFillCountRatio = openShorts > 0 ? parseFloat((openLongs / openShorts).toFixed(3)) : null
+        const openingBias = computeTakerOpeningBias(
+          totals.takerOpenLongVolume,
+          totals.takerOpenShortVolume,
+          crossedAvailable,
+        )
 
         const response: any = {
           overview: {
             mode,
             total_fills: totalFills,
             total_fills_formatted: formatNumber(totalFills),
+            matched_trades: crossedAvailable ? takerFills : null,
             unique_traders: traders.size,
             unique_traders_formatted: formatNumber(traders.size),
             unique_coins: allCoins.size,
-            total_volume_usd: parseFloat(totalVolume.toFixed(2)),
-            total_volume_formatted: formatUSD(totalVolume),
+            total_volume_usd: crossedAvailable ? parseFloat(marketVolume.toFixed(2)) : null,
+            total_volume_formatted: crossedAvailable ? formatUSD(marketVolume) : 'Unavailable',
+            volume_basis: crossedAvailable ? 'single_sided_taker' : 'unavailable_missing_crossed',
+            total_fill_notional_usd: parseFloat(totalVolume.toFixed(2)),
+            total_fill_notional_formatted: formatUSD(totalVolume),
             ...fees,
             total_fees_formatted: fees.total_fees_usd === null ? 'Unavailable' : formatUSD(fees.total_fees_usd),
+            ...builderFees,
+            builder_fees_formatted:
+              builderFees.builder_fees_usd === null ? 'Unavailable' : formatUSD(builderFees.builder_fees_usd),
             total_realized_pnl: parseFloat(totalPnl.toFixed(2)),
             total_pnl_formatted: (totalPnl >= 0 ? '+' : '') + formatUSD(totalPnl),
-            long_short_ratio: lsRatio === null ? null : parseFloat(lsRatio.toFixed(3)),
-            long_short_label:
-              openLongs === 0 && openShorts === 0
-                ? 'No opening fills'
-                : lsRatio === null || lsRatio > 1.05
-                  ? 'Long-biased'
-                  : lsRatio < 0.95
-                    ? 'Short-biased'
-                    : 'Balanced',
+            long_short_ratio: openingBias.ratio,
+            long_short_label: openingBias.label,
+            long_short_basis: openingBias.basis,
+            open_fill_count_ratio: openFillCountRatio,
             direction_breakdown: dirCounts,
           },
           percentiles: {
-            coin_volume_usd: buildPercentileSummary(volumeByCoin.map((item) => item.volume_usd)),
+            coin_volume_usd: buildPercentileSummary(
+              volumeByCoin.map((item) => item.volume_usd ?? item.fill_notional_usd),
+            ),
             trader_volume_usd: buildPercentileSummary(topTraders.map((item) => item.volume_usd)),
             trader_realized_pnl_usd: buildPercentileSummary(Array.from(traderData.values()).map((item) => item.pnl)),
           },
@@ -958,8 +1154,12 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
 
         const notices = [
           LIQUIDATION_NOTICE,
-          FILL_VOLUME_NOTICE,
-          ...(fees.fees_status === 'unavailable' ? [HYPERLIQUID_FEE_NOTICE] : []),
+          crossedAvailable ? MARKET_VOLUME_NOTICE : MISSING_CROSSED_VOLUME_NOTICE,
+          LONG_SHORT_NOTICE,
+          ...(fees.fees_status === 'unavailable' || builderFees.builder_fees_status === 'unavailable'
+            ? [HYPERLIQUID_FEE_NOTICE]
+            : []),
+          ...(resolvedWindow.range_kind === 'timestamp_range' ? [TIMESTAMP_INCLUSIVE_NOTICE] : []),
           ...getTimestampWindowNotices(resolvedWindow),
           ...(effectiveFrom > fromBlock
             ? [
@@ -987,7 +1187,10 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
         }
 
         const formattedResponse = formatHyperliquidAnalyticsResponse(response, response_format as ResponseFormat)
-        const summary = `Hyperliquid analytics${coin ? ` for ${coin.join(', ')}` : ''}: ${totalFills.toLocaleString()} fills, ${traders.size} traders, $${totalVolume.toLocaleString(undefined, { maximumFractionDigits: 0 })} volume`
+        const volumeHeadline = crossedAvailable
+          ? `${totalFills.toLocaleString()} fills (${takerFills.toLocaleString()} trades), ${traders.size} traders, $${marketVolume.toLocaleString(undefined, { maximumFractionDigits: 0 })} market volume`
+          : `${totalFills.toLocaleString()} fills, ${traders.size} traders, $${totalVolume.toLocaleString(undefined, { maximumFractionDigits: 0 })} fill notional`
+        const summary = `Hyperliquid analytics${coin ? ` for ${coin.join(', ')}` : ''}: ${volumeHeadline}`
         if (!cursor) {
           setCachedHyperliquidAnalyticsResult(cacheKey, {
             response: JSON.parse(JSON.stringify(response)) as Record<string, any>,
@@ -1003,7 +1206,7 @@ export function registerHyperliquidAnalyticsTool(server: McpServer) {
           formattedResponse,
           response,
           summary,
-          shortSummary: `Hyperliquid summary: ${totalFills.toLocaleString()} fills, ${traders.size} traders, $${totalVolume.toLocaleString(undefined, { maximumFractionDigits: 0 })} volume`,
+          shortSummary: `Hyperliquid summary: ${volumeHeadline}`,
           notices,
           effectiveFrom,
           hasMoreSections,

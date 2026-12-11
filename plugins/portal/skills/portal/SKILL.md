@@ -4,7 +4,7 @@ description: "Query on-chain data through SQD Portal: EVM logs, transactions and
 license: Apache-2.0
 metadata:
   author: subsquid
-  version: "1.6.5"
+  version: "1.6.6"
   category: portal-core
 ---
 
@@ -81,7 +81,7 @@ Done when the slug answers `200` (or `portal_list_networks` returns it), it is a
   TO=$(curl -s https://portal.sqd.dev/datasets/base-mainnet/head | jq -r .number)
   ```
 
-  The endpoint takes Unix seconds and returns the first block at or after that time. On Tron the answer is approximate (it can land about 1,000 seconds early), so widen the range and filter on the returned block timestamps. A future timestamp answers `404` `not_found`, except on Tron, where it clamps to a block near the head. Block times vary too much for `(now - ts) / block_time` arithmetic. MCP time-based tools take the window directly (`"last hour"`, `"past 30 minutes"`).
+  The endpoint takes Unix seconds and returns the first block at or after that time (including millisecond-timestamp datasets such as Tron, Substrate, and Hyperliquid). A future timestamp answers `404` `not_found`. Block times vary too much for `(now - ts) / block_time` arithmetic. MCP time-based tools take the window directly (`"last hour"`, `"past 30 minutes"`).
 
 Done when every address in the request has a source you can cite and the range has an explicit first and last block or an MCP time window.
 
@@ -91,7 +91,7 @@ Done when every address in the request has a source you can cite and the range h
 
 ### MCP
 
-The live catalog is the source of truth: read `sqd://tools` for the grouped tool guide and `sqd://tools/{tool_name}` for a tool's exact inputs. For a multi-step investigation (a wallet incident, a contract's activity), read `sqd://investigations` first and collect the evidence it lists. Start with a summary, analytics or time-series tool, then query rows. When a tool's schema lacks the filter the question needs, such as Bitcoin address filtering, use the Stream API for that request.
+The live catalog is the source of truth: read `sqd://tools` for the grouped tool guide, `sqd://tools/{tool_name}` for a tool's exact inputs, and `sqd://schema/{bitcoin,substrate,hyperliquid,tron}` for non-EVM schemas. For a multi-step investigation (a wallet incident, a contract's activity), read `sqd://investigations` first and collect the evidence it lists. Start with a summary, analytics or time-series tool, then query rows (direct lookups like `transaction_hash`, Solana `signature`, and Bitcoin `address`/`txid` are supported on the transaction query tools). When a tool's schema lacks a filter or you need a raw NDJSON export, use the Stream API for that request.
 
 ### Stream API
 
@@ -138,7 +138,7 @@ Done when the request has both ends of its range or an explicit time window, at 
 {"header":{"number":19500000,"hash":"0x...","parentHash":"0x...","timestamp":1234567890},"logs":[...]}
 ```
 
-One response is a batch, and it can end before `toBlock`. Read the last block number `N`, request again from `N + 1` with the same `toBlock`, filters and fields, and repeat until you reach `toBlock` or receive `204 No Content` (the range has no blocks yet). Near the chain head, also pass `parentBlockHash` and handle `409` as described under Errors, or use `/finalized-stream`.
+One response is a batch, and it can end before `toBlock`. Read the last block number `N`, request again from `N + 1` with the same `toBlock`, filters and fields, and repeat until you reach `toBlock` or receive `204 No Content` (the range has no blocks yet). Portal uses adaptive read-ahead stream windows by default; pass `?adaptive=false` to request a fixed window. Near the chain head, also pass `parentBlockHash` and handle `409` as described under Errors, or use `/finalized-stream`.
 
 Done when the rows cover the whole requested range, or the answer states which part they cover.
 
@@ -164,13 +164,13 @@ Branch on `type`, match on `code`, and read `message` as prose for people.
 
 | `type` | What to do |
 |---|---|
-| `rate_limit_error` (`529` `overloaded`) | Wait the `Retry-After` seconds, then resend |
+| `rate_limit_error` (`529` `overloaded`) | Wait the `Retry-After` seconds, then resend (also returned when Portal's global stream byte budget is reached) |
 | `availability_error` (`502`, `503`) | Resend with backoff |
 | `invalid_request_error` (`400`, `404`, `409`) | Fix the request; the same one fails again |
 | `authentication_error`, `permission_error` (`403`) | Fix the credential or its scope; see `references/setup.md` |
 | `api_error` (`500`) | Report it with the `x-request-id` response header |
 
-A `409` `base_block_mismatch` is a fork: the body lists canonical `previousBlocks`, and you walk back to one you trust and resume from there. `references/error-handling.md` has every code, the fork-recovery walk and the `Retry-After` rules.
+A `409` `base_block_mismatch` is a fork: the body lists canonical `previousBlocks`, and you walk back to one you trust and resume from there. `references/error-handling.md` has every code, the fork-recovery walk and the `Retry-After` rules. For persistent availability or overload errors, check <https://status.sqd.dev/> (agent-readable markdown at <https://status.sqd.dev/status.md>).
 
 MCP tool errors carry `error.code`, `error.origin`, `error.retryable` and `error.suggestions`; after an invalid-input error, a corrected call works on the same connection.
 

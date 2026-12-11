@@ -2,10 +2,10 @@
 name: pipes-sdk
 description: Build and run blockchain indexers with the SQD Pipes SDK (EVM, Solana, Tron, Bitcoin, Hyperliquid) that write to ClickHouse, PostgreSQL, BigQuery, Parquet or Pub/Sub. Use when the user wants a new indexer scaffolded, a Portal query or pipes_handoff recipe turned into a maintained pipeline (backfill, recurring sync, joins, stored tables), a Pipes indexer that crashes, stalls, syncs slowly or writes wrong data fixed, or one validated and deployed.
 license: Apache-2.0
-compatibility: Requires Node.js 22 LTS (@subsquid/pipes needs >=22.15.0) and pnpm/pnpx to run @subsquid/pipes-cli.
+compatibility: Requires Node.js 22 LTS (@subsquid/pipes needs >=22.15.0) and npx (or pnpm >=10.5) to run @subsquid/pipes-cli.
 metadata:
   author: subsquid
-  version: "1.6.5"
+  version: "1.6.6"
   category: core
 ---
 
@@ -24,16 +24,17 @@ A pipe streams Portal data through decoders and transforms into a target, and re
 
 A bounded question answered in chat, or a one-off export, belongs to the **portal** skill. An existing [Ponder](https://ponder.sh) indexer keeps its handlers and schema on [Ponder on Portal](https://docs.sqd.dev/en/sdk/alternative-clients/ponder).
 
-## Versions (checked 2026-11-11)
+## Versions (checked 2026-12-11)
 
-- `@subsquid/pipes` `1.0.0-beta.11` and `@subsquid/pipes-cli` `1.0.0-beta.3` are the `latest` dist-tags. The `beta` and `alpha` tags point at older builds, so install `latest` or an exact version. Re-check with `npm view @subsquid/pipes dist-tags --json`.
-- Node.js 22 LTS (`engines.node` is `>=22.15.0`). Setup and platform notes: [ENVIRONMENT_SETUP.md](references/ENVIRONMENT_SETUP.md).
-- Current API names: `evmPortalStream`, `solanaPortalStream`, `hyperliquidFillsPortalStream`, `evmEventDecoder`, `chunkForInsert`, `mockPortal` for tests, and `add*Request` on query builders. Decoders sit under `outputs`, and a raw query is transformed with `query.build().pipe(...)`. Code written for the alpha line (`evmDecoder`, `evmPortalSource`, `batchForInsert`) maps through the [rename table](references/SDK_FEATURES.md#renamed-in-the-beta-line).
-- Changed between beta.7 and beta.11:
-  - A ClickHouse `onRollback` calls `store.removeRowsAfter(safeCursor, { tables })`, which replaces the deprecated `store.removeAllRows`.
-  - `solanaInstructionDecoder` takes the typegen module as `program`, one decoder per program deployment. `programId` is deprecated.
-  - `effectiveGasPrice` and `type` are optional on EVM transactions.
-  - The pipe checks its configuration at startup and stops with a coded error (`E0003`, `E0004`, `E2321`) on setups that earlier versions ran with wrong results.
+- `@subsquid/pipes`, `@subsquid/pipes-cli` (binary `pipes`), and `@subsquid/pipes-ui` (binary `pipes-ui`) are at `1.0.0` on the `latest` dist-tag. The `beta` and `alpha` tags point at older prereleases, so install `latest` or an exact `1.0.0` version. Re-check with `npm view @subsquid/pipes dist-tags --json`.
+- Node.js 22 LTS (`engines.node` is `>=22.15.0`); if using pnpm, `pnpm >= 10.5` is required because generated `pnpm-workspace.yaml` omits `packages`. Setup and platform notes: [ENVIRONMENT_SETUP.md](references/ENVIRONMENT_SETUP.md).
+- Current API names: `evmPortalStream`, `evmStream` (experimental Portal + JSON-RPC fallback), `solanaPortalStream`, `hyperliquidFillsPortalStream`, `evmEventDecoder`, `chunkForInsert`, `mockPortal` for tests, and `add*Request` on query builders. Decoders sit under `outputs`, and a raw query is transformed with `query.build().pipe(...)`. Pre-1.0 names (`evmDecoder`, `evmPortalSource`, `EvmPortalStreamOptions`, `batchForInsert`, `mockEvmPortalStream`) map through the [rename table](references/SDK_FEATURES.md#renamed-in-the-beta-line).
+- Key 1.0.0 behaviors:
+  - `portal: { url, apiKey }` sends `x-api-key` (an empty `""` or omitted key sends no header).
+  - EVM block types are strict again (`effectiveGasPrice` and `type` required), with built-in chain presets (`evmSchemas`) for known datasets (`arbitrum-one`, `cronos-mainnet`, `etherlink-mainnet`, `etherlink-shadownet`, `hedera-mainnet`, `mantle-mainnet`, `metis-mainnet`). Blocks that violate the selected schema stop with `E1008` and print a copyable `schema` rule.
+  - `pipeTo()` handles `SIGTERM`/`SIGINT` gracefully by default (`E3001` `PipelineStoppedError`, `E3002` `PipelineShutdownTimeoutError`), and targets no longer close externally supplied clients.
+  - Startup checks catch invalid or drifted setups with coded errors (`E0003`, `E0004`, `E0006` factory store coverage, `E2012` ClickHouse 26.8+ sync repair, `E2109`–`E2113` Drizzle snapshot evolution, `E2321`–`E2322` Parquet state).
+  - ClickHouse `onRollback` calls `store.removeRowsAfter(safeCursor, { tables })`; `solanaInstructionDecoder` takes `program` (one decoder per program deployment).
 
 ## Build an indexer
 
@@ -81,7 +82,7 @@ Done when you can state the dataset slug that answered `200`, every address with
 For EVM and Solana, the CLI writes the project. Pass the whole configuration as JSON (inline or a file path):
 
 ```bash
-pnpx @subsquid/pipes-cli@1.0.0-beta.3 init --config '{
+npx @subsquid/pipes-cli@1.0.0 init --config '{
   "projectFolder": "/path/to/my-indexer",
   "packageManager": "npm",
   "networkType": "evm",
@@ -91,7 +92,7 @@ pnpx @subsquid/pipes-cli@1.0.0-beta.3 init --config '{
 }'
 ```
 
-The schema is strict. `pnpx @subsquid/pipes-cli@1.0.0-beta.3 init --schema` prints every template ID (camelCase: `erc20Transfers`, `uniswapV3Swaps`, `custom`, `tokenBalances`), its params and the targets. An optional `pipeId` fixes the pipe's cursor key; the CLI saves the config to `pipes.config.json`, so a regenerated project keeps its cursor.
+The config schema is strict, and `init` validates event/instruction names and argument types against fetched ABIs/IDLs. Treat `npx @subsquid/pipes-cli@1.0.0 init --schema` as the authoritative source for template IDs (`erc20Transfers`, `uniswapV3Swaps`, `custom`, `tokenBalances`), params, `rpcFallback`, and targets (the hosted CDN schema URL can lag `1.0.0`). An optional `pipeId` fixes the pipe's cursor key; the CLI saves the config to `pipes.config.json`, so regenerating with `--force` from the parent directory keeps the cursor.
 
 For Tron, Bitcoin and Hyperliquid, assemble the project from the patterns in [TEMPLATES.md](references/TEMPLATES.md), with stream and query APIs from [SDK_FEATURES.md](references/SDK_FEATURES.md).
 
@@ -99,9 +100,9 @@ Done when the project folder holds `src/index.ts` and its dependencies are insta
 
 ### 3. Fit the project to its environment
 
-1. **ABI (custom template).** CLI beta.3 generates `src/contracts/` with typegen 5, which the project cannot load: `ls <project>/src/contracts` shows a directory per address and `abi.support.ts`. Regenerate with `@subsquid/evm-typegen@4.6.0` as in [Pattern 1](references/TROUBLESHOOTING.md#error-pattern-1-abi-version-mismatch), so there is one `0x<address>.ts` per contract. Then `grep "export const events" <project>/src/contracts/*.ts` lists the events you researched. When it lists only `Upgraded`, the ABI came from a proxy: generate types from the implementation, update the import in `src/index.ts`, and keep the proxy address in `contracts:`.
-2. **Its own database.** The CLI names the database `pipes` in every project, and two projects with an `erc20_transfers` table would write into the same one. Create a database named after the project with hyphens turned into underscores (`my-indexer` becomes `my_indexer`) and set it in `<project>/.env` (`CLICKHOUSE_DATABASE=...`).
-3. **Credentials.** `SELECT 1` succeeds with the configured credentials. Check that without displaying them, and replace generated demo passwords before shared or hosted use: [CREDENTIALS.md](references/CREDENTIALS.md).
+1. **ABI (custom template).** CLI 1.0.0 pins `@subsquid/evm-typegen@^4` and resolves proxy implementation ABIs into `abi/<address>.json` before generating `src/contracts/0x<address>.ts`. Confirm `grep "export const events" <project>/src/contracts/*.ts` lists the events you researched. If proxy resolution failed (only `Upgraded` appears, or unverified proxy) or an older beta project generated typegen 5 directories (`abi.support.ts`), supply the verified implementation ABI and regenerate with `@subsquid/evm-typegen@^4` as in [Pattern 1](references/TROUBLESHOOTING.md#error-pattern-1-abi-version-mismatch) and [Pattern 4b](references/TROUBLESHOOTING.md#error-pattern-4b-proxy-contract-abi--crash-on-startup), keeping the proxy address in `contracts:`.
+2. **Its own database.** The CLI names the database `pipes` in every project, and two projects with an `erc20_transfers` table would write into the same one. Create a database named after the project with hyphens turned into underscores (`my-indexer` becomes `my_indexer`) and set `CLICKHOUSE_DATABASE=...` in `<project>/.env` (the ClickHouse server container itself uses `CLICKHOUSE_DB`). For PostgreSQL/Drizzle, keep `tablesFilter: ['!sync', '!*__snapshots']` in `drizzle.config.ts` and apply schema changes with `db:generate` + `db:migrate` (never `db:push`).
+3. **Credentials.** `SELECT 1` succeeds with the configured credentials. Check that without displaying them, replace generated demo passwords before shared or hosted use, and set `PORTAL_API_KEY` (and `RPC_URL` if `rpcFallback: true`) in `.env`: [CREDENTIALS.md](references/CREDENTIALS.md).
 4. **Docker files.** The CLI writes `docker-compose.yml` and a `Dockerfile` into every project. When the user runs their own database, delete both and point `.env` at it.
 
 Done when `src/contracts/` holds one module per contract that exports the events from step 1, `.env` names a database only this project uses, and `SELECT 1` succeeds.
@@ -112,7 +113,7 @@ Done when `src/contracts/` holds one module per contract that exports the events
 cd <project-folder> && npm run dev
 ```
 
-The first line shows the start block. `Resuming from X` means a cursor already exists:
+The first line shows the start block (`Start indexing from block N` on a cold start, or `Resuming indexing from block N` when a cursor already exists):
 
 | Situation | Action |
 |---|---|
@@ -145,25 +146,25 @@ Done when the indexer runs past the point where it failed and the affected table
 
 | Symptom | Cause | See |
 |---|---|---|
-| `Type 'LogParams' not assignable`, or `ERR_MODULE_NOT_FOUND` for `src/contracts/0x….js` on a new `custom` project | Code from `@subsquid/evm-typegen@5` (evm-abi 1.x) in a project that needs evm-abi `0.3.1`; the CLI generates it by default | [Pattern 1](references/TROUBLESHOOTING.md#error-pattern-1-abi-version-mismatch) |
+| `Type 'LogParams' not assignable`, or `ERR_MODULE_NOT_FOUND` for `src/contracts/0x….js` | Code from `@subsquid/evm-typegen@5` (evm-abi 1.x) in a project that needs evm-abi `0.3.1` (fixed in CLI 1.0.0; affects manual typegen 5 or older beta projects) | [Pattern 1](references/TROUBLESHOOTING.md#error-pattern-1-abi-version-mismatch) |
 | Portal 429, 529, timeout, `ECONNREFUSED` | Rate limit or network; the SDK retries these itself | [Pattern 2](references/TROUBLESHOOTING.md#error-pattern-2-portal-api-connection-failed) |
 | `portal response stalled` or `stalled: waiting for data` in the log | A response stopped sending data; the client re-requests | [Stall watchdog](references/STREAM_RESILIENCE.md#stalled-responses-and-the-stall-watchdog) |
 | `ClickHouse authentication failed` | Credentials, or the database is not running | [Pattern 3](references/TROUBLESHOOTING.md#error-pattern-3-database-connection-failed) |
 | `Unknown table 'pipes.sync'` in the ClickHouse server log on the first run | Harmless: the SDK creates the table and continues | [Pattern 3](references/TROUBLESHOOTING.md#harmless-unknown-table-pipessync-on-first-run) |
-| `Cannot read properties of undefined (reading 'topic')` | A proxy's ABI was loaded | [Pattern 4b](references/TROUBLESHOOTING.md#error-pattern-4b-proxy-contract-abi--crash-on-startup) |
+| `Cannot read properties of undefined (reading 'topic')` | A proxy's ABI was loaded (when auto proxy resolution fails or manual typegen ran against the proxy) | [Pattern 4b](references/TROUBLESHOOTING.md#error-pattern-4b-proxy-contract-abi--crash-on-startup) |
 | The database stays empty | Start block, proxy, filter, or a cursor from another pipe | [Pattern 5](references/TROUBLESHOOTING.md#error-pattern-5-missing-data) |
-| A factory indexer shows 0 rows for 30 to 60 s | It reads forward from `range.from` before children exist | [Pattern 5b](references/TROUBLESHOOTING.md#error-pattern-5b-factory-indexer-shows-zero-data) |
-| Timestamps show 1970 | The JS value's precision differs from the column's | [Pattern 5c](references/TROUBLESHOOTING.md#error-pattern-5c-timestamps-show-1970-dates) |
+| A factory indexer shows 0 rows for 30 to 60 s | It reads forward from `range.from` before children exist (never start a factory from `'latest'`) | [Pattern 5b](references/TROUBLESHOOTING.md#error-pattern-5b-factory-indexer-shows-zero-data) |
+| Timestamps show 1970 | The JS value's precision differs from the column's (CLI 1.0.0 uses `DateTime` + seconds; ClickHouse 26.8+ reads numeric JSON as seconds even for `DateTime64`) | [Pattern 5c](references/TROUBLESHOOTING.md#error-pattern-5c-timestamps-show-1970-dates) |
 | `heap out of memory`, or the process is killed | Batches too large | [Pattern 6](references/TROUBLESHOOTING.md#error-pattern-6-memory-issues) |
-| `Table already exists`, or a type mismatch | Schema drift | [Pattern 7](references/TROUBLESHOOTING.md#error-pattern-7-clickhouse-schema-issues) |
+| `Table already exists`, unknown field error, or a type mismatch | Schema drift (CLI 1.0.0 sets `input_format_skip_unknown_fields: 0`) | [Pattern 7](references/TROUBLESHOOTING.md#error-pattern-7-clickhouse-schema-issues) |
 | `ZSTD_error_prefix_unknown` | Node.js 25 zstd bug; run Node.js 22 | [Pattern 9](references/TROUBLESHOOTING.md#error-pattern-9-nodejs-version-compatibility-issues) |
 | Hyperliquid validation counts far off | The SDK and Portal batch blocks differently | [Pattern 10](references/TROUBLESHOOTING.md#error-pattern-10-hyperliquid-validation--sdk-vs-portal-block-batching) |
 | `addFillRequest ... reading 'from'` | `addFillRequest()` has no `range` | [Pattern 10b](references/TROUBLESHOOTING.md#error-pattern-10b-hyperliquid-addfillrequest-missing-range) |
-| `evmDecoder is not a function`, or an import is missing after a reinstall | A floating `"alpha"` pin pulled a build with the renamed API | [Pattern 11](references/TROUBLESHOOTING.md#error-pattern-11-renamed-sdk-exports-after-reinstall) |
-| An `E0003`, `E0004`, `E1003`, `E1006`, `E2321`, `E2411` or `E2426` code | A startup configuration check, an out-of-order block, a deep fork, or target state | [Pattern 12](references/TROUBLESHOOTING.md#error-pattern-12-coded-sdk-errors) |
-| The BigQuery target throws `E22xx` at startup | Missing dataset, schema drift or a partition mismatch | [BIGQUERY_TARGET.md](references/BIGQUERY_TARGET.md) |
+| `evmDecoder is not a function`, or an import is missing after a reinstall | A floating `"alpha"` or old beta pin pulled a build with renamed/removed exports | [Pattern 11](references/TROUBLESHOOTING.md#error-pattern-11-renamed-sdk-exports-after-reinstall) |
+| Coded errors (`E0003`–`E0006`, `E1003`/`E1006`/`E1008`, `E2012`, `E2109`–`E2113`, `E2321`–`E2322`, `E2411`/`E2426`/`E2428`–`E2429`, `E3001`–`E3002`) | Startup config, schema mismatch, factory coverage, ClickHouse 26.8+ sync, Drizzle snapshots, Parquet/PubSub state, or graceful shutdown | [Pattern 12](references/TROUBLESHOOTING.md#error-pattern-12-coded-sdk-errors) |
+| The BigQuery target throws `E22xx` at startup | Missing dataset, schema drift, corrupt state (`E2214`), or a partition mismatch | [BIGQUERY_TARGET.md](references/BIGQUERY_TARGET.md) |
 
-Every coded error prints a `See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/<code>` line with its own page.
+Every coded error (102 codes across `E0001`–`E3002` as of 2026-12-11; full catalog at <https://docs.sqd.dev/en/sdk/pipes-sdk/reference/errors>) prints a `See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/<code>` line with its own page.
 
 ## SDK features by need
 
@@ -171,10 +172,13 @@ Every coded error prints a `See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/<c
 |---|---|
 | A start or end given as a date | [Time-based ranges](references/SDK_FEATURES.md#time-based-ranges) |
 | A JSON ABI used without codegen | [`defineAbi`](references/SDK_FEATURES.md#defineabi--use-json-abis-without-codegen) |
+| Chain-specific EVM block schemas (`E1008`, `evmSchemas`) | [EVM schema rules & presets](references/SDK_FEATURES.md#evm-schema-rules--chain-presets) |
+| Portal + JSON-RPC fallback (`evmStream`, experimental) | [RPC fallback (`evmStream`)](references/SDK_FEATURES.md#evm-portal--rpc-fallback-evmstream) |
 | Tron or Bitcoin streams and query builders | [Tron](references/SDK_FEATURES.md#tron-portal-streams), [Bitcoin](references/SDK_FEATURES.md#bitcoin-portal-streams) |
-| Tests against mock Portal blocks | [Testing](references/SDK_FEATURES.md#testing-with-subsquidpipestestingevm) |
+| Graceful shutdown (`SIGTERM`/`SIGINT`, `E3001`/`E3002`) | [Graceful shutdown](references/SDK_FEATURES.md#graceful-shutdown) |
+| Tests against mock Portal blocks or mock Bitcoin RPC | [Testing](references/SDK_FEATURES.md#testing-with-subsquidpipestestingevm) |
 | Faster re-runs over the same range | [Portal response cache](references/SDK_FEATURES.md#portal-response-cache-cache) |
-| Prometheus metrics, OpenTelemetry traces, a local dashboard | [Metrics](references/SDK_FEATURES.md#prometheus-metrics-metrics), [tracing](references/SDK_FEATURES.md#opentelemetry-tracing-profiler), [Pipes UI](https://docs.sqd.dev/en/sdk/pipes-sdk/evm/guides/basic-development/pipes-ui) |
+| Prometheus metrics, OpenTelemetry traces, Pipes UI (`1.0.0`) | [Metrics](references/SDK_FEATURES.md#prometheus-metrics-metrics), [tracing](references/SDK_FEATURES.md#opentelemetry-tracing-profiler), [Pipes UI](references/SDK_FEATURES.md#pipes-ui) |
 | Several pipes in one database | [Cursor keying](references/SDK_FEATURES.md#cursor-keying--upgrading-to-alpha15) |
 | Aggregations, custom targets, factory event filtering | [PATTERNS.md](references/PATTERNS.md) |
 

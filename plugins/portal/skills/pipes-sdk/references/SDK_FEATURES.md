@@ -1,18 +1,19 @@
 # SDK 1.0 Features & Testing
 
-Reference for SDK 1.0+ APIs: time-based ranges, `defineAbi`, query builders, typed errors, decode-error hooks, the testing library, Tron/Bitcoin streams, BigQuery/Parquet/Pub/Sub targets, finality, and cursor keying. Examples target `@subsquid/pipes@1.0.0-beta.11`, which was npm `latest` on 2026-11-11; the `beta` tag still pointed to beta.4 on that date. Re-check with `npm view @subsquid/pipes dist-tags --json`.
+Reference for SDK 1.0+ APIs: ranges, `defineAbi`, query builders, EVM schema presets, Portal + RPC fallback, graceful shutdown, typed errors, decode-error hooks, testing utilities, Tron/Bitcoin streams, targets, custom targets, and observability. Examples target `@subsquid/pipes@1.0.0`, which was npm `latest` on 2026-12-11 (the `beta` and `alpha` tags point to older prereleases). Re-check with `npm view @subsquid/pipes dist-tags --json`.
 
 ## Renamed in the Beta Line
 
-The beta line (and alpha.17+) removed the old aliases and renamed several exports. Old names hard-error on current installs; code written against ≤ alpha.16 needs these renames:
+The 1.0 line removed pre-1.0 aliases and renamed several exports. Code written against alpha or early beta builds needs these updates:
 
-| ≤ alpha.16 | Current | Module |
-|------------|---------|--------|
+| Pre-1.0 | 1.0.0 | Module |
+|---------|-------|--------|
 | `evmDecoder` | `evmEventDecoder` | `@subsquid/pipes/evm` |
 | `evmPortalSource` (alias) | `evmPortalStream` (only name) | `@subsquid/pipes/evm` |
+| `EvmPortalStreamOptions` | `ChainStreamOptions<Out>` (+ `EvmSchemaOption<S>`), shared across all chains | `@subsquid/pipes`, `@subsquid/pipes/evm` |
 | `solanaPortalSource` (alias) | `solanaPortalStream` (only name) | `@subsquid/pipes/solana` |
 | `hyperliquidFillsPortalSource` (alias) | `hyperliquidFillsPortalStream` (only name) | `@subsquid/pipes/hyperliquid` |
-| `evmPortalMockStream` | `mockPortal({ blocks })` from `@subsquid/pipes/testing`; the intermediate name `mockEvmPortalStream` still exists but is deprecated | `@subsquid/pipes/testing/evm` |
+| `evmPortalMockStream`, `mockEvmPortalStream`, `finalizedMockPortal` | Removed; use `mockPortal({ blocks })` | `@subsquid/pipes/testing` |
 | `batchForInsert` / `chunk` | `chunkForInsert` | `@subsquid/pipes/targets/drizzle/node-postgres` |
 | `factorySqliteDatabase` / `contractFactoryStore` | `contractFactorySqliteStore` | `@subsquid/pipes/evm` |
 | `SdkError` (enum) | `SdkErrorName` | `@subsquid/pipes` |
@@ -21,14 +22,15 @@ The beta line (and alpha.17+) removed the old aliases and renamed several export
 | `createDefaultLogger` | `defaultLogger` | `@subsquid/pipes` |
 | `addLog`, `addTransaction`, `addInstruction`, `addFill`, etc. | `addLogRequest`, `addTransactionRequest`, `addInstructionRequest`, `addFillRequest`, etc. | Every query builder |
 | `createFinalizationBuffer` / `finalizationBuffer` | Removed; finalized-only targets declare `requiresFinalizedStream: true` | Target/source contract |
+| `DecodedInstruction.blockNumber` | Removed; use `block.number` (`programId` is present) | `@subsquid/pipes/solana` |
 
-Prefer the `evmQuery()`, `solanaQuery()`, `hyperliquidFillsQuery()`, `tronQuery()`, and `bitcoinQuery()` factories over direct query-builder constructors. A query builder may be passed directly as `outputs`; call `.build()` before chaining `.pipe()` transforms. Source-level `.pipe()` / `.pipeComposite()` was removed: put one chainable output or a named output record inside the source's required `outputs` option.
+Prefer the `evmQuery()`, `solanaQuery()`, `hyperliquidFillsQuery()`, `tronQuery()`, and `bitcoinQuery()` factories over direct query-builder constructors. A query builder may be passed directly as `outputs`; call `.build()` before chaining `.pipe()` transforms. Source-level `.pipe()` / `.pipeComposite()` was removed: put one chainable output or a named output record inside the source's required `outputs` option. `StreamData<Out>` and `ChainStreamOptions<Out>` are shared across EVM, Solana, Bitcoin, Tron, and Hyperliquid fills.
 
-Other breaking renames to check when upgrading: `RunConfig` → `PipeContext`, `createDevRunner` → `devRunner`, `ResultOf<T>` → `OutputOf<T>`, `BatchCtx` → `BatchContext`, and `PortalClientOptions` duration keys now end in `Ms` (`maxIdleTimeMs`, `maxWaitTimeMs`, `headPollIntervalMs`). Metrics use `sqd_processed_block` / `sqd_end_block`, the preview endpoint is `/preview/transformation`, profiler options use `name` instead of `id`, and Solana decoded instructions expose `event.block.number` instead of top-level `event.blockNumber`.
+Other breaking renames to check when upgrading: `RunConfig` → `PipeContext`, `createDevRunner` → `devRunner`, `ResultOf<T>` → `OutputOf<T>`, `BatchCtx` → `BatchContext`, and `PortalClientOptions` duration keys end in `Ms` (`maxIdleTimeMs`, `maxWaitTimeMs`, `headPollIntervalMs`). Metrics use `sqd_processed_block` / `sqd_end_block`, the preview endpoint is `/preview/transformation`, and profiler options use `name` instead of `id`.
 
 ## Time-Based Ranges
 
-Ranges accept ISO date strings and `Date` objects. Dates are auto-resolved to block numbers via the Portal API.
+`PortalRange` accepts block/slot numbers, ISO date strings, `Date` objects, or `'latest'` (for `from`). Dates are resolved to block numbers via the Portal API.
 
 ```typescript
 evmEventDecoder({
@@ -42,14 +44,17 @@ evmEventDecoder({
   events: { ... },
 })
 
-// Formatted block numbers (underscores OK)
+// Formatted block numbers (underscores or commas OK in strings)
 evmEventDecoder({ range: { from: '18_908_900' }, ... })
 
-// Latest block (only for `from`)
+// Latest block (only for `from`; avoid on contractFactory decoders)
 evmEventDecoder({ range: { from: 'latest' }, ... })
 ```
 
-**Validation:** Inverted ranges (`from > to`) and unresolvable timestamps throw `BlockRangeConfigurationError` (E0002).
+**Strict numeric rules (1.0.0):**
+- In `PortalRange`, a `number` is **always a block or slot number**, never a Unix timestamp. Pass an ISO string or `Date` for time-based bounds.
+- `query.includeAllBlocks(range?)` takes a strict `Range` (`{ from: number; to?: number }` — numbers only, no dates or `'latest'`).
+- Inverted ranges (`from > to`) and unresolvable timestamps throw `BlockRangeConfigurationError` (`E0002`).
 
 ## `defineAbi` — Use JSON ABIs Without Codegen
 
@@ -166,31 +171,98 @@ Request methods on the Bitcoin query builder: `addTransactionRequest` (`{inputs,
 - `scriptPubKeyType` gives the standard classification (`pubkeyhash`, `scripthash`, `witness_v0_keyhash`, `witness_v1_taproot`, `nulldata`, …) — no manual script parsing needed
 - Coinbase inputs have `coinbase` set and no `txid`/`vout`/prevout data
 
-## New EVM Query Fields (alpha.14+)
+## EVM Schema Rules & Chain Presets
 
-Added to the EVM field selection:
-- **Block:** `uncles`, `withdrawalsRoot`, `withdrawals` (alpha.14+); `blobGasUsed`, `excessBlobGas` (alpha.20+)
-- **Transaction:** `logsBloom`, `accessList` (alpha.14+); EIP-4844 blob fields `blobVersionedHashes`, `blobGasUsed`, `blobGasPrice` (alpha.20+, populated on type-3 transactions)
+EVM block and transaction types in `1.0.0` are **strict by default** — `transaction.effectiveGasPrice` (`bigint`) and `transaction.type` (`number`) are required again, and every received block is validated against the fields the query selects.
 
-- **Block, Avalanche header fields** (beta.7+, all optional): `extDataHash`, `blockExtraData`, `blockGasCost`, `extDataGasUsed`, `timestampMilliseconds`, `minDelayExcess`, `targetExponent`, `minPriceExponent`, `settledHeight`, `settledGasUnix`, `settledGasNumerator`, `settledExcess`. `timestampMilliseconds`, `settledHeight` and `settledGasUnix` are `number`; the two hashes are hex strings; the rest are `bigint`.
+- **Built-in dataset presets (`evmSchemas` / `evmSchemaDatasets`):** when `portal` is a literal URL matching one of the 7 datasets with known nullable fields — `arbitrum-one` (`arbitrum`), `cronos-mainnet` (`cronos`), `etherlink-mainnet` and `etherlink-shadownet` (`etherlink`), `hedera-mainnet` (`hedera`), `mantle-mainnet` (`mantle`), `metis-mainnet` (`metis`) — `evmPortalStream` and `evmStream` apply that preset automatically (both at runtime and in TypeScript types).
+- **Dynamic URLs, proxies, and RPC sources:** a non-literal `string` URL (such as `process.env.PORTAL_URL`) widens the relaxed fields to optional in TypeScript; a proxy URL, RPC source, or custom `BlockStreamClient` gets **no** built-in runtime rules — pass `schema: evmSchemas.mantle` (or a custom rule object) explicitly.
+- **Validation failure (`E1008`):** if a block fails schema validation, the pipe stops with `E1008`, naming the block and every failing field and printing a copyable `schema` rule to add to the stream options.
 
-Portal itself serves a few more columns the SDK schema doesn't type yet (`parentBeaconBlockRoot`, `requestsHash` on blocks; `maxFeePerBlobGas` on transactions). Column availability varies by dataset — `ethereum-mainnet` and `polygon-mainnet` were reindexed from genesis with the full set. alpha.20 also made the decoder tolerant of chains without post-London/post-Cancun fields.
+```typescript
+import { evmPortalStream, evmQuery, evmSchemas } from '@subsquid/pipes/evm'
 
-**Transaction `effectiveGasPrice` and `type` are optional** (beta.8+): typed `effectiveGasPrice?: bigint` and `type?: number`. Some datasets return null for them on old blocks (Mantle up to block 29,459), so handle `undefined` even when the field is selected. `blobGasUsed` and `blobGasPrice` arrive as hex or decimal strings depending on the dataset and decode to `bigint` either way. Source: `src/portal-client/query/evm.ts`.
+const stream = evmPortalStream({
+  id: 'mantle-txs',
+  portal: process.env.PORTAL_URL!,
+  schema: evmSchemas.mantle, // needed when using a proxy URL or RPC fallback on Mantle
+  outputs: evmQuery()
+    .addFields({ block: { number: true }, transaction: { hash: true, effectiveGasPrice: true, type: true } })
+    .addTransactionRequest({ range: { from: 0 }, request: {} }),
+})
+```
+
+### EVM Query Fields
+
+- **Block:** `uncles`, `withdrawalsRoot`, `withdrawals`, `blobGasUsed`, `excessBlobGas`, plus optional Avalanche header fields (`extDataHash`, `blockExtraData`, `blockGasCost`, `extDataGasUsed`, `timestampMilliseconds`, `minDelayExcess`, `targetExponent`, `minPriceExponent`, `settledHeight`, `settledGasUnix`, `settledGasNumerator`, `settledExcess`).
+- **Transaction:** `logsBloom`, `accessList`, and EIP-4844 blob fields `blobVersionedHashes`, `blobGasUsed`, `blobGasPrice` (populated on type-3 transactions; hex or decimal strings decode to `bigint`).
+
+Portal also serves a few columns the SDK schema does not type yet (`parentBeaconBlockRoot`, `requestsHash` on blocks; `maxFeePerBlobGas` on transactions). Column availability varies by dataset — `ethereum-mainnet` and `polygon-mainnet` were reindexed from genesis with the full set.
+
+## EVM Portal + RPC Fallback (`evmStream`)
+
+`evmStream` (experimental in `1.0.0`, exported from `@subsquid/pipes/evm`) reads from an ordered list of sources — typically Portal primary with one or more JSON-RPC endpoints behind it — and falls back automatically when Portal is unavailable or stale:
+
+```typescript
+import { evmEventDecoder, evmStream } from '@subsquid/pipes/evm'
+
+const stream = evmStream({
+  id: 'usdc-transfers',
+  source: [
+    { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet' },
+    { type: 'rpc', url: process.env.RPC_URL! },
+  ],
+  outputs: evmEventDecoder({ range: { from: 21_000_000 }, events: { /* ... */ } }),
+})
+```
+
+- The RPC stack loads lazily when the RPC source is used; install `@subsquid/evm-rpc` and `@subsquid/evm-normalization` together with `@subsquid/evm-rpc`'s peers `@subsquid/rpc-client` and `@subsquid/http-client` (all four are checked at runtime when the RPC source loads).
+- Tune failover with `fallback: { sourceRetries, detection, strategy, finalized }`. Setting `rpcFallback: true` in CLI `1.0.0` EVM configs scaffolds this setup automatically (reading `RPC_URL` from `.env`).
 
 ## Typed Error System
 
-Framework errors carry unique codes linking to docs (`https://docs.sqd.dev/en/sdk/pipes-sdk/errors/{code}`).
+Framework errors carry unique codes (**102 codes** across `E0001`–`E3002`, checked 2026-12-11 at <https://docs.sqd.dev/en/sdk/pipes-sdk/reference/errors>) linking to `https://docs.sqd.dev/en/sdk/pipes-sdk/errors/{code}`.
 
-| Error | Code | When |
-|-------|------|------|
-| `DefaultPipeIdError` | E0001 | `.pipeTo()` called without `id` on source |
-| `BlockRangeConfigurationError` | E0002 | Inverted range, invalid date with `'latest'`, unresolvable timestamp |
-| `InstructionDecoderConfigurationError` | E0003 | Solana decoder built with an instruction that is not one of `program.instructions`, a `program` without an address, or an unusable discriminator set (missing, duplicated, or mixed-width discriminators) |
-| `EventDecoderConfigurationError` | E0004 | Two entries of one `evmEventDecoder` can match the same log |
-| `PortalBlockOrderError` | E1006 | The portal delivered a block out of order, twice, or outside the requested range |
+| Code(s) | Scope / When |
+|---------|--------------|
+| `E0001`–`E0002` | Missing pipe `id` (`DefaultPipeIdError`); inverted/unresolvable range (`BlockRangeConfigurationError`) |
+| `E0003`–`E0004` | Invalid `solanaInstructionDecoder` `program`/discriminators; overlapping `evmEventDecoder` filters |
+| `E0005` | Invalid `shutdown` option passed to `pipeTo()` |
+| `E0006` | `contractFactory` resumed with a store missing factory events up to the target cursor |
+| `E1003`, `E1006`, `E1008` | Unresolvable deep fork; out-of-order/duplicate portal block; block failed EVM `schema` check (prints copyable rule) |
+| `E2012` | ClickHouse 26.8+ misreads pre-beta.12 sync-table timestamps (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#e2012-clickhouse-268-sync-table-timestamps)) |
+| `E2109`–`E2113` | Drizzle/Postgres snapshot table schema evolution cannot proceed safely (PK change, missing `NOT NULL` before-image, ambiguous column rename, name conflict, stale Drizzle schema) |
+| `E2201`–`E2214` | BigQuery target config, schema/partition drift, and corrupt state (`E2214`) — see [BIGQUERY_TARGET.md](BIGQUERY_TARGET.md) |
+| `E2321`–`E2322` | Parquet directory claimed by another pipe's state file (`E2321`) or holds orphaned data files with no state file (`E2322`) |
+| `E2411`, `E2426`, `E2428`–`E2429` | Pub/Sub state schema mismatch (`E2411`), state write failure (`E2426`), `sequenceBarrier` violated by multiple topics (`E2428`) or backward block order (`E2429`) |
+| `E3001`–`E3002` | Graceful shutdown stopped the pipe cleanly (`PipelineStoppedError`) or exceeded `shutdown.timeout` (`PipelineShutdownTimeoutError`) |
 
-Source and pipe configuration errors are E0xxx. E1xxx covers fork handling and the portal contract. Targets own E2xxx: ClickHouse E20xx, Postgres E21xx, BigQuery E22xx, Parquet E23xx, Pub/Sub E24xx. The full list is `docs/errors.md` in the SDK repository; cause and fix for the start-time errors are in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#error-pattern-12-coded-sdk-errors).
+Code bands: `E0xxx` source/config, `E1xxx` portal/fork/schema, `E2xxx` targets (`E20xx` ClickHouse, `E21xx` Postgres, `E22xx` BigQuery, `E23xx` Parquet, `E24xx` Pub/Sub), `E3xxx` lifecycle/shutdown. Full catalog: `https://docs.sqd.dev/en/sdk/pipes-sdk/reference/errors`; common fixes: [TROUBLESHOOTING.md](TROUBLESHOOTING.md#error-pattern-12-coded-sdk-errors).
+
+## Graceful Shutdown
+
+`pipeTo()` registers `SIGTERM` and `SIGINT` handlers by default (30s timeout budget). On a signal it stops fetching, finishes the in-flight batch, flushes target state, runs `onShutdown` if supplied, and rejects with `PipelineStoppedError` (`E3001`) so code after `await pipeTo(...)` cannot mistake an interruption for a completed range.
+
+```typescript
+import { PipelineStoppedError } from '@subsquid/pipes'
+
+try {
+  await stream.pipeTo(target, {
+    shutdown: {
+      timeout: '30s',
+      onShutdown: async () => {
+        await client.close()
+      },
+    },
+  })
+} catch (err) {
+  if (!(err instanceof PipelineStoppedError)) throw err
+}
+```
+
+- Pass `{ shutdown: false }` to handle signals yourself, or `{ shutdown: () => cleanup() }` as shorthand for `{ onShutdown }`.
+- Exceeding `timeout` rejects with `PipelineShutdownTimeoutError` (`E3002`). Keep `timeout` below your orchestrator's `SIGKILL` deadline (e.g. `stop_grace_period: 40s` in Docker Compose for a 30s timeout).
+- **Client ownership (1.0.0):** targets no longer close clients you pass in (ClickHouse client, `pg.Pool`, BigQuery, Pub/Sub). Close externally supplied clients in `onShutdown` or `finally`.
 
 ## Decode-Error Hook (`onError`)
 
@@ -211,20 +283,22 @@ Use it for known-bad historical records (e.g. an event whose data layout changed
 
 ## Testing with `@subsquid/pipes/testing/evm`
 
-Test pipe logic end-to-end without hitting a real portal. Requires `vitest` and `viem` as dev dependencies.
+Test pipe logic end-to-end without hitting a real portal. Requires `vitest` and `viem` as dev dependencies (note: importing `@subsquid/pipes/testing` currently requires `viem` to be installed).
 
 The library provides:
 - **`mockPortal`** (from `@subsquid/pipes/testing`): spin up a mock portal HTTP server that holds a chain and answers each query from it
-- **`readAll`** (from `@subsquid/pipes/testing`): drain a stream into a flat array of data items
-- **`encodeEvent`** — encode events with full type inference from viem ABIs
-- **`mockBlock`** — build mock blocks with auto-generated metadata
-- **`resetMockBlockCounter`** — reset block numbering between tests
+- **`testLogger`** (from `@subsquid/pipes/testing`): silent/capturing logger for tests
+- **`mockMetricsServer`** (from `@subsquid/pipes/testing`): returns `{ server, counter, gauge, histogram, summary, keys }` — pass `mock.server` to `metrics:`
+- **`encodeEvent`** (from `@subsquid/pipes/testing/evm`): encode events with full type inference from viem ABIs
+- **`mockBlock`** (from `@subsquid/pipes/testing/evm`): build mock blocks with auto-generated metadata (timestamps start at `1_700_000_000 + blockNumber`)
+- **`resetMockBlockCounter`** (from `@subsquid/pipes/testing/evm`): reset block numbering between tests
+- **`mockBitcoinRpc`** (from `@subsquid/pipes/testing/bitcoin`): mock JSON-RPC server for Bitcoin tests
 
 ### Basic test setup
 
 ```typescript
 import { commonAbis, evmEventDecoder, evmPortalStream } from '@subsquid/pipes/evm'
-import { type MockPortal, mockPortal, readAll } from '@subsquid/pipes/testing'
+import { type MockChainPortal, mockPortal } from '@subsquid/pipes/testing'
 import { encodeEvent, mockBlock, resetMockBlockCounter } from '@subsquid/pipes/testing/evm'
 
 const ERC20_ABI = [
@@ -246,8 +320,10 @@ const BOB = '0xc82e11e709deb68f3631fc165ebd8b4e3fc3d18f' as const
 
 ### Test 1: Decode events from mock blocks
 
+Drain streams with `for await` (`readAll` is `@internal` and not part of the public API):
+
 ```typescript
-let portal: MockPortal
+let portal: MockChainPortal
 
 beforeEach(() => resetMockBlockCounter())
 afterEach(async () => await portal?.close())
@@ -273,7 +349,8 @@ it('should decode ERC20 transfers', async () => {
     }).pipe((batch) => batch.transfers),
   })
 
-  const transfers = await readAll(stream)
+  const transfers = []
+  for await (const { data } of stream) transfers.push(...data)
   expect(transfers).toHaveLength(1)
   expect(transfers[0].event.from).toBe(ALICE)
   expect(transfers[0].event.value).toBe(1_000_000n)
@@ -311,7 +388,8 @@ it('should test custom transformations', async () => {
       ),
   })
 
-  const results = await readAll(stream)
+  const results = []
+  for await (const { data } of stream) results.push(...data)
   expect(results[0]).toEqual({ from: ALICE, to: BOB, amount: 2 })
 })
 ```
@@ -319,16 +397,17 @@ it('should test custom transformations', async () => {
 ### Key testing patterns
 
 - `encodeEvent` accepts `abi`, `eventName`, `address`, and typed `args`
-- `mockBlock` auto-generates `number`, `hash`, `timestamp` — call `resetMockBlockCounter()` in `beforeEach`
+- `mockBlock` auto-generates `number`, `hash`, `timestamp` (`1_700_000_000 + blockNumber`) — call `resetMockBlockCounter()` in `beforeEach`
 - `mockPortal({ blocks })` resolves to `{ url, close() }` plus the chain controls below. Pass `portal.url` to `evmPortalStream`
 - The mock answers like the real portal: it filters EVM logs, transactions, traces and state diffs by the query, serves both `/stream` and `/finalized-stream`, answers 204 at the head and 409 for a parent hash that is not on its chain. A block number you did not pass exists as an empty block up to the head
 - Options beside `blocks`: `latest` (defaults to the highest block given), `finalized` (defaults to `latest`; `null` makes the dataset report none), `blocksPerResponse`, `previousBlocks`, `maxAddresses`, `kind`, `delay`
-- Drive the chain during a test with `portal.append(...blocks)`, `portal.fork(at, branch?)`, `portal.setHead({ latest?, finalized? })` and `portal.fail({ status, times?, retryAfter? })` or `portal.fail({ stallAfter, times? })`; `portal.requests` records what the pipe asked for. Declare the variable as `MockChainPortal` (or let it infer) to reach these
-- `mockPortal(responses)`, the list form, replays an exact response sequence and resolves to plain `{ url, close() }`. Use it only when a test needs that exact sequence
-- `mockEvmPortalStream` from `@subsquid/pipes/testing/evm` and `finalizedMockPortal` still exist but are deprecated (beta.9). `mockEvmPortalStream` sends every block in one response whatever the query asks for, so a test built on it cannot catch a wrong filter
+- Drive the chain during a test with `portal.append(...blocks)`, `portal.fork(at, branch?)`, `portal.setHead({ latest?, finalized? })` and `portal.fail({ status, times?, retryAfter? })` (supports `529`) or `portal.fail({ stallAfter, times? })`; `portal.requests` records what the pipe asked for. Declare the variable as `MockChainPortal` (or let it infer) to reach these
+- `mockPortal(responses)`, the list form, replays an exact response sequence (including `529`) and resolves to plain `{ url, close() }`. Use it only when a test needs that exact sequence
+- `mockEvmPortalStream` and `finalizedMockPortal` were **removed** in `1.0.0` — use `mockPortal({ blocks })`
+- `mockMetricsServer()` returns `{ server, counter, gauge, histogram, summary, keys }` — pass `metrics: mock.server` to the stream and inspect `mock.counter('...').total`
 - Chain `.pipe()` on the decoder/query output inside `outputs` to test transformations
 - Multiple event types: pass multiple in `events: { transfers: ..., approvals: ... }` and access `batch.transfers`, `batch.approvals`
-- Bitcoin currently exposes `mockBitcoinRpc` at `@subsquid/pipes/testing/bitcoin`; it records JSON-RPC calls and lets tests return controlled bitcoind results. It does not provide EVM-style mock blocks or a mock Portal stream.
+- Bitcoin exposes `mockBitcoinRpc` at `@subsquid/pipes/testing/bitcoin` to mock JSON-RPC calls; include `time` when mocking `getblockheader` (`{ height, hash, time }`)
 
 ## Decoded Event Field Access in `.pipe()`
 
@@ -346,38 +425,30 @@ When using `evmEventDecoder` with a manual `.pipe()` transform, each decoded eve
 
 **Common mistake:** Using `d.blockNumber` or `d.txHash` (which don't exist). These silently return `undefined`, stored as `0` or `""` in ClickHouse.
 
-**DateTime64(3) gotcha:** For `DateTime64(3, 'UTC')` columns, pass ISO strings via `d.timestamp.toISOString()` with `date_time_input_format: 'best_effort'`. Passing epoch seconds (e.g., `1700392127`) is misinterpreted as `1970-01-20`.
-
-The CLI-generated `enrichEvents` helper (in `src/utils/index.ts`) flattens into `{ ...event, blockNumber, txHash, logIndex, timestamp /* unix SECONDS */, contractAddress }`. It is used **only by the `custom` templates** — the `erc20Transfers`/`uniswapV3Swaps` templates use inline `.pipe()` maps instead, and those emit `timestamp` in **milliseconds** (not seconds; see Timestamp Handling).
+CLI `1.0.0` custom templates generate `eventMetadata` (EVM) and `instructionMetadata` (Solana) helpers (replacing pre-1.0 `enrichEvents`), writing each decoded field into its own column and emitting Unix **seconds** for `timestamp`.
 
 ## Timestamp Handling (CRITICAL)
 
-`d.timestamp.getTime()` returns **milliseconds**. Whether you divide by 1000 depends on the **ClickHouse column precision** — there is no blanket rule:
+`d.timestamp.getTime()` returns **milliseconds**. Match the value format to the **ClickHouse column type and server version**:
 
-| Column type | Stored ticks | Convert `d.timestamp` with |
-|-------------|--------------|----------------------------|
-| `DateTime` (no precision arg) | seconds | `Math.floor(d.timestamp.getTime() / 1000)` |
-| `DateTime(3)` / `DateTime64(3)` | **milliseconds** | `d.timestamp.getTime()` — **no division** |
-
-ClickHouse resolves `DateTime(3)` to `DateTime64(3)` (millisecond precision), so a `DateTime(3)` column stores epoch-**ms**. The CLI's generated ClickHouse tables use `timestamp DateTime(3)` and the generated transformer emits `.getTime()` with **no division** — so "always divide `getTime()` by 1000" is WRONG for the default scaffold and pushes every row to ~1970 if applied.
+| Column type | Recommended JS value | Notes |
+|-------------|----------------------|-------|
+| `DateTime` (CLI 1.0.0 default) | `Math.floor(d.timestamp.getTime() / 1000)` | Unix **seconds** — all CLI 1.0.0 ClickHouse (`erc20Transfers`, `uniswapV3Swaps`, `custom`) and Postgres templates use seconds |
+| `DateTime64(3, 'UTC')` (e.g. Hyperliquid) | `d.timestamp.toISOString()` with `date_time_input_format: 'best_effort'` | Safe across all ClickHouse versions; ClickHouse 26.8+ reads numeric JSON values sent to `DateTime64` as **seconds**, not milliseconds |
 
 ```typescript
-// DateTime column (seconds)
+// DateTime column (CLI 1.0.0 default — Unix seconds)
 timestamp: Math.floor(d.timestamp.getTime() / 1000)
 
-// DateTime(3) / DateTime64(3) column (ms) — the CLI default
-timestamp: d.timestamp.getTime()
+// DateTime64(3, 'UTC') column — pass ISO string with date_time_input_format: 'best_effort'
+timestamp: d.timestamp.toISOString()
 ```
 
-**Both** mismatch directions land near 1970 (seconds into a ms column, or ms into a seconds column), so a "1970" date alone does not tell you which way is wrong — check the **column type**, then match the divisor to it.
-
-### `enrichEvents` vs inline maps
-
-The CLI-generated `enrichEvents` helper divides by 1000 and emits **unix seconds** (`new Date(v.timestamp).getTime() / 1000`) — but it is used only by the `custom` templates. The `erc20Transfers`/`uniswapV3Swaps` templates use inline `.pipe()` maps that emit **milliseconds** (`.getTime()`, no division) to match their `DateTime(3)` columns. Pick the divisor from the column type, not from a habit or from which helper you copied.
+**Debugging 1970 dates:** Older pre-1.0 CLI scaffolds created `timestamp DateTime(3)` columns expecting numeric milliseconds. Always run `DESCRIBE TABLE <db>.<table>` first — passing seconds into a `DateTime(3)` column on older ClickHouse or milliseconds into a `DateTime` column both land near 1970.
 
 ## Target Configuration
 
-Available targets: ClickHouse, PostgreSQL (Drizzle), BigQuery, Parquet, and Google Pub/Sub. (A `memory` target exists in source but is **not** exported from the package; still true in `1.0.0-beta.11`. There is no `./targets/memory` export, so `createMemoryTarget` is internal/testing-only and cannot be imported by consumers.)
+Available targets: ClickHouse, PostgreSQL (Drizzle), BigQuery, Parquet, and Google Pub/Sub. (A `memory` target exists in source for internal tests only and is **not** exported from `@subsquid/pipes@1.0.0`.)
 
 ### ClickHouse
 
@@ -396,11 +467,13 @@ stream.pipeTo(clickhouseTarget({
 }))
 ```
 
-**`store.removeRowsAfter(cursor, { tables, where?, params?, column? })` (beta.10+)** writes the block condition itself: it removes rows above `safeCursor.number` and stops at `safeCursor.upTo` when the target sets it, so the hook cannot remove rows outside the block range this pipe wrote. The target sets `upTo` on a fork (the cursor the fork rolls back from) and after a run that stopped inside its first batch (that batch's last block). `tables` takes one name or an array, and `column` defaults to `block_number`. Pass `where` and `params` only for a table several pipes write, to pick this pipe's rows.
+**`store.removeRowsAfter(cursor, { tables, where?, params?, column? })`** writes the block condition itself: it removes rows above `safeCursor.number` and stops at `safeCursor.upTo` when the target sets it, so the hook cannot remove rows outside the block range this pipe wrote. The target sets `upTo` on a fork (the cursor the fork rolls back from) and after a run that stopped inside its first batch (that batch's last block). `tables` takes one name or an array, and `column` defaults to `block_number`. Pass `where` and `params` only for a table several pipes write, to pick this pipe's rows.
 
-The target saves a start cursor before the first batch's data, so the hook also runs with `reason: 'recovery'` after a crash inside the first batch. There `safeCursor.number` is one block below the range start (`-1` for a range that starts at 0). `store.removeAllRows({ tables, where, params })` is deprecated for this reason: a hook written as `where: 'block_number > {latest:UInt32}'` then removes every row above the range start in the listed tables, including rows another pipe wrote to a shared table. Replace it when you see it in older code. Without an `onRollback` hook the target warns at startup and refuses a fork on the hot stream with E2007.
+The target saves a start cursor before the first batch's data, so the hook also runs with `reason: 'recovery'` after a crash inside the first batch. There `safeCursor.number` is one block below the range start (`-1` for a range that starts at 0). `store.removeAllRows` is deprecated because it can delete another pipe's rows in a shared table. Without an `onRollback` hook the target warns at startup and refuses a fork on the hot stream with `E2007`.
 
-**Rollbacks and materialized views (alpha.16):** `store.removeRowsAfter` removes rows by inserting **cancel rows** (`sign = -1`) when the table is a `CollapsingMergeTree`/`VersionedCollapsingMergeTree` (or Replicated variant) with a `sign` column — the only delete mechanism that propagates through materialized views. Write MVs rollback-aware: aggregate with the sign (`sum(value * sign)`, `sum(sign)` for counts). On any other engine it falls back to a lightweight `DELETE` with a warning — the table is cleaned but MVs built on it keep the removed rows. Irreversible aggregates (`min`, `max`, `uniq`, `argMax`) cannot be rolled back by any mechanism — recompute the affected tail after a fork. A `minmax` skip index on `block_number` is auto-created on first rollback; call `store.ensureRollbackIndex({ table })` in `onStart` to set it up eagerly.
+**ClickHouse 26.8+ (`E2012`):** ClickHouse 26.8+ reads numeric JSON inputs to `DateTime64` as seconds instead of milliseconds. If a `sync` table created by a pre-beta.12 SDK is opened on ClickHouse 26.8+, startup stops with `E2012` until the sync-table timestamps are repaired; see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#e2012-clickhouse-268-sync-table-timestamps). CLI 1.0.0 also sets `input_format_skip_unknown_fields: 0` so column mismatches fail inserts loudly.
+
+**Rollbacks and materialized views:** `store.removeRowsAfter` removes rows by inserting **cancel rows** (`sign = -1`) when the table is a `CollapsingMergeTree`/`VersionedCollapsingMergeTree` (or Replicated variant) with a `sign` column — the only delete mechanism that propagates through materialized views. Write MVs rollback-aware: aggregate with the sign (`sum(value * sign)`, `sum(sign)` for counts). On any other engine it falls back to a lightweight `DELETE` with a warning — the table is cleaned but MVs built on it keep the removed rows. Irreversible aggregates (`min`, `max`, `uniq`, `argMax`) cannot be rolled back by any mechanism — recompute the affected tail after a fork. A `minmax` skip index on `block_number` is auto-created on first rollback; call `store.ensureRollbackIndex({ table })` in `onStart` to set it up eagerly.
 
 ### PostgreSQL with Drizzle
 
@@ -420,15 +493,15 @@ stream.pipeTo(drizzleTarget({
   onBeforeRollback: async ({ tx, cursor }) => { /* optional, before rollback deletes */ },
   onAfterRollback: async ({ tx, cursor }) => { /* optional, after rollback deletes */ },
   settings: {
-    state: { id: 'my-pipe' },                         // pin cursor key (alpha.15+); defaults to the pipe id
+    state: { id: 'my-pipe' },                         // pin cursor key; defaults to the pipe id
     transaction: { isolationLevel: 'serializable' },  // default isolation level
   },
 }))
 ```
 
-**Insert via `tx`, not `ctx.db`.** Each `onData` batch runs inside the target's snapshot/rollback transaction, and `tx` is that transaction handle. Writing through `ctx.db` bypasses it, so the rows escape the rollback snapshot and a reorg can't undo them. The callback takes **one** destructured object `{ tx, data, ctx }` — not two positional args. Use `chunkForInsert` (named `batchForInsert`/`chunk` before the beta line), exported from `@subsquid/pipes/targets/drizzle/node-postgres`, to split large batches under Postgres's 32767-parameter limit.
-
-Beta.3 fixed Drizzle snapshot triggers and rollback to use real database column names rather than TypeScript property names.
+- **Insert via `tx`, not `ctx.db`.** Each `onData` batch runs inside the target's snapshot/rollback transaction, and `tx` is that transaction handle. Writing through `ctx.db` bypasses it, so rows escape the rollback snapshot and a reorg cannot undo them. The callback takes **one** destructured object `{ tx, data, ctx }`. Use `chunkForInsert` from `@subsquid/pipes/targets/drizzle/node-postgres` to stay under Postgres's 32,767-parameter limit.
+- **`tablesFilter` in `drizzle.config.ts`:** include `tablesFilter: ['!sync', '!*__snapshots']` so Drizzle never diffs or drops Pipes' internal state/snapshot tables. Apply schema changes via `db:generate` + `db:migrate` (never `db:push`).
+- **Automatic snapshot schema evolution (1.0.0):** on startup the target reconciles each `<table>__snapshots` table when you add or drop columns on a tracked table (the DB role must own `<table>__snapshots`). Changing an existing column's type is not auto-evolved, and unsafe changes stop with `E2109`–`E2113` (primary key changed with live undo data, missing `NOT NULL` before-image, ambiguous rename, name conflict, or stale Drizzle schema).
 
 ### BigQuery
 
@@ -458,9 +531,9 @@ stream.pipeTo(bigqueryTarget({
 }))
 ```
 
-Key facts: tables auto-create with `PARTITION BY RANGE_BUCKET(block_number, …)` (partition column forced `INT64 NOT NULL`); declared schema is enforced against existing tables (fails fast on mismatch); reorgs run bounded `DELETE`s per tracked table, resumed idempotently after crashes. An optional `onBeforeRollback: async ({ cursor }) => ...` fires after the safe cursor resolves, before the per-table `DELETE`s. Gotchas: `TIMESTAMP` wire format is INT64 **microseconds** (`date.getTime() * 1000`; a JS `Date` also works, a raw milliseconds number lands in 1970 — see [BIGQUERY_TARGET.md](BIGQUERY_TARGET.md#the-timestamp-microseconds-rule)); uint256 overflows BIGNUMERIC (max ≈ 5.79e38) — clamp and keep the exact decimal in a STRING column.
+Key facts: uses the BigQuery Storage Write API; tables auto-create with `PARTITION BY RANGE_BUCKET(block_number, …)` (partition column forced `INT64 NOT NULL`); declared schema is enforced against existing tables (fails fast on mismatch); reorgs run bounded `DELETE`s per tracked table, resumed idempotently after crashes; per-table write streams close automatically in `finally` (externally supplied `bigquery`/`writer` clients remain open). Gotchas: `TIMESTAMP` wire format is INT64 **microseconds** (`date.getTime() * 1000` or JS `Date` — raw milliseconds land in 1970); uint256 overflows `BIGNUMERIC` (38 integer digits, max ≈ 5.79e38) — clamp and keep the exact decimal in a `STRING` column.
 
-Deep reference — the full `bigqueryTarget` option set, GCP prerequisites, the `sync` WAL table, fork and crash recovery, the `E2201`–`E2213` codes, and query-cost rules: [BIGQUERY_TARGET.md](BIGQUERY_TARGET.md).
+Deep reference — full `bigqueryTarget` options, GCP prerequisites, `sync` WAL table, fork/crash recovery, `E2201`–`E2214` codes, and query-cost rules: [BIGQUERY_TARGET.md](BIGQUERY_TARGET.md).
 
 ### Google Pub/Sub (beta.2+)
 
@@ -494,19 +567,19 @@ stream.pipeTo(pubsubTarget({
 }))
 ```
 
-`topics` routes emit BigQuery CDC-compatible JSON rows with `_id`, `_CHANGE_TYPE`, and `_CHANGE_SEQUENCE_NUMBER`; fork repair emits a later `DELETE` or restoring `UPSERT`. `bigint` encodes as a decimal string and `Date` as RFC 3339, so choose destination column types accordingly. The SQLite state file is load-bearing: keep it on durable storage and run one producer per path. Losing its sequence counter can cause BigQuery to ignore lower replacement sequence numbers.
+`topics` routes emit BigQuery CDC-compatible JSON rows with `_id`, `_CHANGE_TYPE`, `_CHANGE_SEQUENCE_NUMBER`, and a `_finalized` message attribute; fork repair emits a later `DELETE` or restoring `UPSERT`. `bigint` encodes as a decimal string and `Date` as RFC 3339, so choose destination column types accordingly. The SQLite state file is load-bearing: keep it on durable storage and run one producer per path. Losing its sequence counter can cause BigQuery to ignore lower replacement sequence numbers.
 
-Options that decide whether the pipe starts and what it publishes (`src/targets/pubsub/pubsub-target.ts` at beta.11):
+Key `pubsubTarget` options (`1.0.0`):
 
-- **`allowColdStart`** (default `false`): a run that finds empty state is refused with E2420, because restarting the sequence under a namespace that already published makes rows freeze downstream. Set `true` to bootstrap a namespace that has never published, then remove it.
+- **`allowColdStart`** (default `false`): a run that finds empty state is refused with `E2420`, because restarting the sequence under a namespace that already published makes rows freeze downstream. Set `true` to bootstrap a namespace that has never published, then remove it.
 - **`publishFrom`** (default `'latest'`): resolved to the current head on first start and persisted. The pipe may read earlier blocks for warm-up, but nothing below this block is published. Pass a block number to publish history.
-- **`sequenceBarrier`** (default `true`): keeps `_CHANGE_SEQUENCE_NUMBER` gap-free, which limits the producer to one topic (E2428) and in practice one route (E2429 on a batch spanning several blocks). Merge streams into one route's `map`, or set `false` when no consumer relies on a contiguous sequence.
+- **`sequenceBarrier`** (default `true`): keeps `_CHANGE_SEQUENCE_NUMBER` gap-free, which limits the producer to one topic (`E2428`) and in practice one route (`E2429` on a batch spanning several blocks). Merge streams into one route's `map`, or set `false` when no consumer relies on a contiguous sequence.
 - **`mode`** on a route: `'event'` (default, ids are write-once) or `'materialized'` (ids may be revised; `windowTopic` builds such a route).
 - **`assumeNoForks`**, **`topicSetup`** (`'validate'` default, `'create'`, `'none'`), **`attributes`**, **`publish.*`** and **`settings.id`**: see the published `pubsubTarget` reference.
 
-Every route is a CDC row route; there is no `signals` option. Pub/Sub delivery is at-least-once. Needs the optional peers `@google-cloud/pubsub` and `better-sqlite3`.
+Every route is a CDC row route; `signals` was removed. Pub/Sub delivery is at-least-once. Needs the optional peers `@google-cloud/pubsub` and `better-sqlite3`.
 
-**State upgrades.** The state file is schema 4. A schema 3 file written by `1.0.0-beta.4` migrates in place on first open and keeps its change sequence. It is refused with E2411 only while its outbox still holds signal operations: let beta.4 drain the outbox, then upgrade. A state file from any other version needs the SDK version that wrote it, or fresh state under a fresh namespace and a consumer re-bootstrap. From beta.11 finalized rows are deleted later, 1,000 rows per transaction between batches, so a batch no longer stalls when finality advances. A failed state write (full, missing or read-only volume) stops the pipe with E2426; see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#error-pattern-12-coded-sdk-errors).
+**State upgrades (`E2411`):** schema 4 is current. A schema 3 file from `1.0.0-beta.4` migrates in place once its outbox has no pending signal operations. Any other incompatible state version stops with `E2411` — recover by creating fresh state under a fresh `namespace` with `allowColdStart: true` and re-bootstrapping downstream consumers (never delete state under an already-published namespace). Finalized rows prune incrementally (1,000 rows per transaction between batches). A failed state write stops with `E2426`; see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#error-pattern-12-coded-sdk-errors).
 
 ### Parquet
 
@@ -527,30 +600,47 @@ stream.pipeTo(parquetTarget({
   }],
   settings: {
     rollover: { maxBytes: 128 * 1024 * 1024 },
-    engine: parquetjsEngine({ compression: 'SNAPPY' }),
+    engine: parquetjsEngine({ rowGroupSize: 10_000, compression: 'SNAPPY' }),
   },
   onData: ({ store, data }) => { store.insert('transfers', data.transfers.map(t => ({ /* row */ }))) },
 }))
 ```
 
-Key facts: writes **finalized-only** rotating files (`<min>-<max>.parquet`) readable directly by DuckDB/Spark/Athena/ClickHouse `s3()`; constant memory; crash-safe via a durable cursor file (`_sqd_parquet_state.<pipe-id>.json`). One `dir` belongs to one pipe: a directory that already holds another pipe's state file is refused at startup with E2321 (beta.9+), and `settings.id` only names the state file. Leaf column types: `INT64`, `INT32`, `UTF8`, `BYTE_ARRAY`, `BOOLEAN`, `DOUBLE`, `TIMESTAMP`, `DATE`, `JSON` (plus nested `LIST` and `STRUCT`); `DECIMAL` is unsupported (use `UTF8` or a scaled `INT64`). Configure `UNCOMPRESSED`, `SNAPPY` (default), `GZIP`, or `BROTLI` through `parquetjsEngine({ compression })` or per-column compression, not as a top-level target setting. Requires optional peer dep `@dsnp/parquetjs`. `onData` must be a pure function of the batch (recovery re-processes finalized blocks and expects byte-identical rows).
+Key facts: writes **finalized-only** rotating files (`<min>-<max>.parquet`) readable directly by DuckDB/Spark/Athena/ClickHouse `s3()`; constant memory; crash-safe via a durable cursor file (`_sqd_parquet_state.<pipe-id>.json`). One `dir` belongs to one pipe: startup refuses a directory that holds another pipe's state file (`E2321`) or published `.parquet` files with no state file (`E2322`) before touching anything; `settings.id` only names the state file. Leaf column types: `INT64`, `INT32`, `UTF8`, `BYTE_ARRAY`, `BOOLEAN`, `DOUBLE`, `TIMESTAMP`, `DATE`, `JSON` (plus nested `LIST` and `STRUCT`); `DECIMAL` is unsupported (use `UTF8` or a scaled `INT64`). Configure `rowGroupSize` and `compression` (`UNCOMPRESSED`, `SNAPPY` default, `GZIP`, `BROTLI`) on `parquetjsEngine({ rowGroupSize, compression })`, **not** as top-level fields on `ParquetSettings`. Requires optional peer dep `@dsnp/parquetjs`. `onData` must be a pure function of the batch.
 
-### Finalized-only target semantics (beta.2+)
+### Custom & Finalized-Only Targets (`createTarget`)
 
-Parquet and other finalized-only targets now declare `requiresFinalizedStream: true`; the source reads `/finalized-stream` directly instead of buffering hot blocks. A bounded range whose `to` is above the finalized head waits until those blocks finalize. On a dataset that never advances finality, that range does not complete, so CI/cron backfills should end at or below the finalized head. Custom finalized-only targets should set the same flag and write rows as they arrive; `createFinalizationBuffer`, `finalizationBuffer`, and the `Finalization` state type are removed.
+Custom targets use `createTarget({ requiresFinalizedStream?, write, resolveFork? })`:
+
+- `write` receives `{ id, finalized, read, logger }`. Call `read(state?, options?)`:
+  - `state?: TargetState` is `{ latest: BlockCursor; finalized: BlockCursor | null }` — **`finalized` is a required key** (pass `null` explicitly when unknown or cold-started, never omit it).
+  - `options?: ReadOptions` supports `{ perBlockUnfinalized?: boolean }` for targets that attribute rollbacks to a batch's last block (like Postgres snapshots); row-stamped targets like ClickHouse leave it off.
+- Finalized-only targets set `requiresFinalizedStream: true`; the source then reads `/finalized-stream` directly (`createFinalizationBuffer` / `FinalizationBuffer` are removed). A bounded range whose `to` is above the finalized head waits until those blocks finalize, so CI/cron backfills should end at or below the finalized head.
 
 ## Cursor Keying — Upgrading to alpha.15
 
-Since alpha.15, targets key their sync cursor by the pipe's source `id` (previously a static `"stream"` key in ClickHouse). Applies to ClickHouse, BigQuery, Postgres, and Parquet.
+Targets key their sync cursor by the pipe's source `id` (previously a static `"stream"` key in ClickHouse). Applies to ClickHouse, BigQuery, Postgres, and Parquet.
 
 - **Fresh projects:** nothing to do — each pipe's progress is isolated by its `id`.
 - **Upgrading one pipe per database:** the legacy ClickHouse cursor migrates to the pipe's `id` automatically on first resume.
 - **Upgrading multiple pipes that shared one offset table:** only one of them owned the surviving legacy cursor — pin an explicit cursor key per pipe via `clickhouseTarget({ settings: { id: '...' } })` **before** upgrading such setups.
 - The pipe `id` passed to `*PortalStream({ id })` is therefore load-bearing: renaming it orphans the old cursor and the pipe re-syncs from its range start.
 
-## Stream Options: Response Cache, Metrics, Tracing
+## Stream Options: Auth, Cache, Metrics, Tracing, Pipes UI
 
-These wire in as top-level options on the `*PortalStream({ ... })` call.
+These wire in as top-level options on `*PortalStream({ ... })` / `evmStream({ ... })`.
+
+### Portal API key (`portal.apiKey`)
+
+Pass an object to `portal:` to authenticate with `x-api-key` (an empty string `""` or `undefined` omits the header; the user configures the key in their own environment):
+
+```typescript
+evmPortalStream({
+  id: 'erc20',
+  portal: { url: 'https://portal.sqd.dev/datasets/ethereum-mainnet', apiKey: portalKey },
+  outputs: evmEventDecoder({ /* ... */ }),
+})
+```
 
 ### Portal response cache (`cache`)
 
@@ -572,8 +662,12 @@ evmPortalStream({
 ```typescript
 import { metricsServer } from '@subsquid/pipes/metrics/node'
 
-evmPortalStream({ /* ... */ metrics: metricsServer() })
+evmPortalStream({ /* ... */ metrics: metricsServer({ port: 9090 }) })
 ```
+
+- `metricsServer()` uses its own Prometheus registry and defaults CORS to loopback origins (`localhost`, `127.0.0.1`, `[::1]` on any port). Override with `cors: { origin: ['https://dash.example.com'] }` or `cors: false`.
+- Custom metrics require an explicit numeric value on `Counter.inc(1)` or `Counter.inc(labels, 1)` (zero-arg `.inc()` is not accepted).
+- When running multiple pipes locally with `devRunner` (`@subsquid/pipes/runtime/node`), `retry: 0` disables retries (in pre-1.0 it fell back to 5).
 
 ### OpenTelemetry tracing (`profiler`)
 
@@ -584,3 +678,17 @@ evmPortalStream({ /* ... */ profiler: opentelemetryProfiler() })
 ```
 
 The stream-level `profiler?: boolean | SpanHooks` defaults to **on when `NODE_ENV !== 'production'`**. Pass `opentelemetryProfiler()` to export spans over OTLP (needs `@opentelemetry/sdk-node` + an exporter), or `profiler: false` to disable.
+
+### Pipes UI
+
+`@subsquid/pipes-ui@1.0.0` (binary `pipes-ui`) serves a local dashboard over one or more `metricsServer()` instances:
+
+```bash
+# Put config.yaml in the working directory (or set PIPES_UI_CONFIG=/path/to/config.yaml):
+# metrics_server_url:
+#   - url: http://localhost:9090
+#     name: Local Dev
+PORT=3000 npx @subsquid/pipes-ui@1.0.0
+```
+
+Configure endpoints via `config.yaml` / `PIPES_UI_CONFIG` and bind port via `PORT` (default `3000`); there is no `METRICS_SERVER_URL` environment variable. See [Pipes UI docs](https://docs.sqd.dev/en/sdk/pipes-sdk/evm/guides/basic-development/pipes-ui).

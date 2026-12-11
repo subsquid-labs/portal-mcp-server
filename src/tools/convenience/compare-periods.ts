@@ -51,7 +51,7 @@ type BucketAccumulator = {
   lastBlockNumber?: number
   blocksInBucket: number
   txCount: number
-  gasPriceSum: number
+  gasPriceSum: bigint
   gasPriceCount: number
   gasUsedSum: number
   utilizationSum: number
@@ -117,7 +117,7 @@ function createBucketAccumulators(
     bucketTimestamp: seriesStartTimestamp + bucketIndex * intervalSeconds,
     blocksInBucket: 0,
     txCount: 0,
-    gasPriceSum: 0,
+    gasPriceSum: 0n,
     gasPriceCount: 0,
     gasUsedSum: 0,
     utilizationSum: 0,
@@ -256,6 +256,9 @@ export async function computeWindowSeries(params: {
     const queryExtras: any = {}
 
     if (metric === 'transaction_count' || metric === 'unique_addresses') {
+      if (metric === 'unique_addresses' && chainType === 'bitcoin') {
+        throw new Error('unique_addresses comparison is not supported for Bitcoin datasets.')
+      }
       baseFields.transaction = { transactionIndex: true }
       if (metric === 'unique_addresses') {
         if (chainType === 'tron') {
@@ -336,7 +339,8 @@ export async function computeWindowSeries(params: {
         }
 
         if (chunk.length === 0) {
-          break
+          currentFrom = plannedTo + 1
+          continue
         }
 
         sortResults(chunk)
@@ -393,8 +397,10 @@ export async function computeWindowSeries(params: {
       if (metric === 'avg_gas_price') {
         const baseFeePerGas = getBlockBigIntString(block, 'baseFeePerGas')
         if (baseFeePerGas) {
-          bucket.gasPriceSum += parseInt(baseFeePerGas)
-          bucket.gasPriceCount++
+          try {
+            bucket.gasPriceSum += BigInt(baseFeePerGas)
+            bucket.gasPriceCount++
+          } catch {}
         }
         return
       }
@@ -438,7 +444,7 @@ export async function computeWindowSeries(params: {
       if (metric === 'transaction_count') {
         value = bucket.txCount
       } else if (metric === 'avg_gas_price') {
-        value = bucket.gasPriceCount > 0 ? bucket.gasPriceSum / bucket.gasPriceCount / 1e9 : 0
+        value = bucket.gasPriceCount > 0 ? Number(bucket.gasPriceSum) / bucket.gasPriceCount / 1e9 : 0
       } else if (metric === 'gas_used') {
         value = bucket.gasUsedSum
       } else if (metric === 'block_utilization') {
@@ -447,22 +453,26 @@ export async function computeWindowSeries(params: {
         value = bucket.addresses.size
       }
 
+      const roundedValue =
+        metric === 'avg_gas_price' && value > 0 && value < 0.1 ? Number(value.toFixed(6)) : Number(value.toFixed(2))
       return {
         bucket_index: bucket.bucketIndex,
         timestamp: bucket.bucketTimestamp,
         timestamp_human: formatTimestamp(bucket.bucketTimestamp),
         blocks_in_bucket: bucket.blocksInBucket,
-        value: Number(value.toFixed(2)),
+        value: roundedValue,
         ...(bucket.firstBlockNumber !== undefined && bucket.lastBlockNumber !== undefined
           ? { block_range: `${bucket.firstBlockNumber}-${bucket.lastBlockNumber}` }
           : {}),
       }
     })
 
-    const values = timeSeries.map((point) => point.value)
-    const avg = values.reduce((sum, pointValue) => sum + pointValue, 0) / values.length
-    const min = Math.min(...values)
-    const max = Math.max(...values)
+    const isRateMetric = metric === 'avg_gas_price' || metric === 'block_utilization'
+    const statPoints = isRateMetric ? timeSeries.filter((point) => point.blocks_in_bucket > 0) : timeSeries
+    const values = (statPoints.length > 0 ? statPoints : timeSeries).map((point) => point.value)
+    const avg = values.length > 0 ? values.reduce((sum, pointValue) => sum + pointValue, 0) / values.length : 0
+    const min = values.length > 0 ? Math.min(...values) : 0
+    const max = values.length > 0 ? Math.max(...values) : 0
     const filledBuckets = buckets.filter((bucket) => bucket.blocksInBucket > 0).length
     const windowComplete = filledBuckets === expectedBuckets
 

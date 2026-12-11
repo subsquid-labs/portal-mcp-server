@@ -77,7 +77,7 @@ From verified source code or ABI:
 
 ### Step 5: Check for Proxy Patterns
 
-**Common gotcha**: Most major DeFi protocols use proxy contracts (Aave, Compound, Lido, USDC, etc.)
+**Common gotcha**: Most major DeFi protocols use proxy contracts (Aave, Compound, Lido, USDC, etc.). CLI `1.0.0` automatically resolves standard proxy implementation ABIs into `abi/<address>.json`, but verify `src/contracts/*.ts` after scaffolding — unverified/non-standard proxies and manual `evm-typegen` runs still return only the proxy ABI.
 
 **How to detect BEFORE generating the indexer**:
 1. Check block explorer for "Proxy" label or "Read as Proxy" tab

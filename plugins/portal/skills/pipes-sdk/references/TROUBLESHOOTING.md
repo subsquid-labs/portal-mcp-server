@@ -22,33 +22,33 @@ Type 'LogParams' is not assignable to type 'EvmLogParams'
 Property 'topics' is missing in type 'LogParams'
 ```
 
-On a project fresh from the CLI's `custom` EVM template, at the first `npm run dev`:
+On a `custom` EVM project whose contracts were generated with typegen 5 (manual run or older CLI beta.3–beta.4):
 ```
 Error [ERR_MODULE_NOT_FOUND]: Cannot find module '<project>/src/contracts/0x<address>.js'
 SyntaxError: The requested module '@subsquid/evm-abi' does not provide an export named 'func'
 ```
 
-**Root cause:** `@subsquid/evm-abi` v1.x.x instead of v0.3.1. `@subsquid/pipes` 1.0.0-beta.11 depends on `@subsquid/evm-abi` `0.3.1` exactly, and CLI-generated EVM projects pin the same version. `@subsquid/evm-typegen@5` depends on `@subsquid/evm-abi` `^1.0.0` and generates code for that API, so generate ABI modules with `@subsquid/evm-typegen@4.6.0` (see [ABI_GUIDE.md](ABI_GUIDE.md)). Re-check with `npm view @subsquid/pipes@1.0.0-beta.11 dependencies --json`.
+**Root cause:** `@subsquid/evm-abi` v1.x.x instead of v0.3.1. `@subsquid/pipes@1.0.0` depends on `@subsquid/evm-abi` `0.3.1` exactly, and CLI-generated EVM projects pin the same version. `@subsquid/evm-typegen@5` depends on `@subsquid/evm-abi` `^1.0.0` and generates code for that API, so generate ABI modules with `@subsquid/evm-typegen@^4` (`4.6.0`; see [ABI_GUIDE.md](ABI_GUIDE.md)). Re-check with `npm view @subsquid/pipes@1.0.0 dependencies --json`.
 
 **Fix:**
 ```json
 // package.json
 {
   "dependencies": {
-    "@subsquid/evm-abi": "^0.3.1"
+    "@subsquid/evm-abi": "0.3.1"
   }
 }
 ```
 Then `npm install` and verify types resolve.
 
-**Fix for the fresh `custom` project** (reproduced on 2026-11-11 with CLI 1.0.0-beta.3, reported as [subsquid/pipes-sdk#220](https://github.com/subsquid/pipes-sdk/issues/220); re-check a newer CLI before applying): the CLI generates `src/contracts/` with `@subsquid/evm-typegen@latest`, which is 5.0.0. Typegen 5 writes a directory per contract plus `abi.support.ts` for the evm-abi 1.x API, while `src/index.ts` imports `./contracts/<address>.js` and `package.json` pins evm-abi `0.3.1`. Keep the pins and regenerate the contract module with typegen 4.6.0, which writes the single `<address>.ts` file the import expects:
+**Fix for typegen 5 output in `src/contracts/`** (fixed in `@subsquid/pipes-cli@1.0.0`, which pins `@subsquid/evm-typegen@^4`; applies to manual runs of `@subsquid/evm-typegen@latest` or older beta.3–beta.4 projects): typegen 5 writes a directory per contract plus `abi.support.ts`, while `src/index.ts` imports `./contracts/<address>.js`. Keep the `0.3.1` pin and regenerate the contract module with typegen 4:
 
 ```bash
 rm -rf src/contracts/0x<address> src/contracts/abi.support.ts
 npx @subsquid/evm-typegen@4.6.0 src/contracts 0x<address> --chain-id <chain-id>
 ```
 
-That fetches the ABI by address, as the CLI did. To generate from a reviewed local ABI file, name it `0x<address>.json` and follow [ABI_GUIDE.md](ABI_GUIDE.md). The pipe then loads and goes on to connect to its target. `erc20Transfers` and `uniswapV3Swaps` projects are unaffected: they ship their ABI modules and run no typegen.
+To generate from a reviewed local ABI file (such as `abi/0x<address>.json`), follow [ABI_GUIDE.md](ABI_GUIDE.md). `erc20Transfers` and `uniswapV3Swaps` projects ship their own ABI modules and run no typegen.
 
 ## Error Pattern 2: Portal API Connection Failed
 
@@ -95,11 +95,11 @@ Error: Database 'pipes' does not exist
    docker exec clickhouse clickhouse-client --query "CREATE DATABASE IF NOT EXISTS pipes"
    ```
 
-**BigQuery sink:** failures look nothing like this — there is no local process and no connection string. Credentials come from Google application-default credentials, and the dataset must already exist (the target creates tables, never datasets). Configuration failures surface as `E2201`–`E2213` codes; see [BIGQUERY_TARGET.md](BIGQUERY_TARGET.md).
+**BigQuery sink:** failures look nothing like this — there is no local process and no connection string. Credentials come from Google application-default credentials, and the dataset must already exist (the target creates tables, never datasets). Configuration and state failures surface as `E2201`–`E2214` codes; see [BIGQUERY_TARGET.md](BIGQUERY_TARGET.md).
 
 ### Harmless: `Unknown table 'pipes.sync'` on First Run
 
-On a brand-new indexer, the SDK tries to read the sync table for resume state, fails (it doesn't exist yet), then creates it. **Ignore this error on first run.** At beta.11 the SDK catches the `UNKNOWN_TABLE` answer without logging it, so the pipe's own log stays clean; the message appears in the ClickHouse server log and in `system.query_log`. The name follows your config: `<database>.<settings.table>`, `pipes.sync` with the CLI defaults.
+On a brand-new indexer, the SDK tries to read the sync table for resume state, fails (it doesn't exist yet), then creates it. **Ignore this error on first run.** The SDK catches the `UNKNOWN_TABLE` answer without logging it, so the pipe's own log stays clean; the message appears in the ClickHouse server log and in `system.query_log`. The name follows your config: `<database>.<settings.table>`, `pipes.sync` with the CLI defaults.
 
 ## Error Pattern 4: Event Decoding Failed
 
@@ -130,7 +130,7 @@ TypeError: Cannot read properties of undefined (reading 'topic')
     at evmEventDecoder (evm-decoder.ts:...)   // "at evmDecoder" on alpha-era installs
 ```
 
-**Diagnosis:** CLI/typegen fetched the proxy ABI (only `Upgraded` event), but `index.ts` references events like `Supply`, `Borrow`, etc. that only exist on the implementation.
+**Diagnosis:** Proxy ABI resolution failed (unverified/custom proxy) or manual typegen ran against the proxy address (only `Upgraded` event), while `index.ts` references events like `Supply` or `Borrow` that live on the implementation. (CLI `1.0.0` resolves standard proxy implementation ABIs into `abi/<address>.json` automatically, so this now occurs mainly on non-standard/unverified proxies or manual typegen.)
 
 **Confirm:**
 ```bash
@@ -176,28 +176,29 @@ See [ABI_GUIDE.md](ABI_GUIDE.md) for the full proxy handling guide, including no
 
 **Fix:**
 - Wait 60–90 seconds
-- To track ALL historical children, set `range.from` to the factory's deployment block
-- Verify contracts are being discovered: `ls -la <project>/*.sqlite` (size > 0)
+- Set `range.from` to the factory's deployment block (e.g. `12_369_621` for Ethereum Uniswap V3) — **never** start a factory from `'latest'` (SDK `1.0.0` logs a warning because earlier child contracts will not be decoded)
+- Verify contracts are being discovered: `ls -la <project>/data/*.sqlite` (or `<project>/*.sqlite` on older scaffolds) has size > 0
+- If the pipe stops at startup with `E0006`, the factory SQLite store is missing blocks up to the target's saved cursor — see [E0006](#e0006-factory-store-missing-blocks-up-to-resume-cursor)
 
 ## Error Pattern 5c: Timestamps Show 1970 Dates
 
 **Symptoms:** All dates in ClickHouse show as `1970-01-28`, `1970-01-21`, or similar.
 
-**Diagnosis:** The JS value's precision doesn't match the column's — and this fails in **both** directions, so "1970" alone doesn't tell you which way. Check the column type first:
+**Diagnosis:** The JS value's precision doesn't match the ClickHouse column type or ClickHouse server version — and this fails in both directions. Check the column type first:
 ```bash
 docker exec clickhouse clickhouse-client \
   --query "DESCRIBE TABLE <db>.<table>" | grep timestamp
 ```
-ClickHouse parses `DateTime(3)` as `DateTime64(3)` (millisecond precision). A **seconds** value in that column lands in 1970 just as badly as a **milliseconds** value in a plain `DateTime` (verified: `1782669669` → `1970-01-21`).
+In CLI `1.0.0`, all generated ClickHouse tables (`erc20Transfers`, `uniswapV3Swaps`, `custom`) use `timestamp DateTime` and emit **Unix seconds** (`getTime() / 1000`). Older pre-1.0 scaffolds used `DateTime(3)`, and ClickHouse 26.8+ reads numeric JSON inputs to `DateTime64` as **seconds**, not milliseconds.
 
-**Fix:** Match the JS value to the column precision:
+**Fix:** Match the JS value to the column type:
 
-| Column type | Precision | Correct JS value |
-|-------------|-----------|------------------|
-| `DateTime` | seconds | `Math.floor(d.timestamp.getTime() / 1000)` |
-| `DateTime(3)` / `DateTime64(3)` | milliseconds | `d.timestamp.getTime()` (do **not** divide) |
+| Column type | Recommended JS value |
+|-------------|----------------------|
+| `DateTime` (CLI `1.0.0` default) | `Math.floor(d.timestamp.getTime() / 1000)` (Unix seconds) |
+| `DateTime64(3, 'UTC')` (e.g. Hyperliquid) | `d.timestamp.toISOString()` with `date_time_input_format: 'best_effort'` |
 
-CLI-generated tables use `timestamp DateTime(3)`, so the scaffold's transformers correctly emit undivided `getTime()` — do **not** "fix" them by dividing. The `enrichEvents` helper (custom templates only) emits seconds, matching a plain `DateTime` column.
+If a pre-1.0 `sync` table fails on ClickHouse 26.8+ with `E2012`, follow [E2012](#e2012-clickhouse-268-sync-table-timestamps).
 
 **Recovery:** Drop this pipe's data tables, delete its cursor row (`SELECT id, current, finalized FROM <db>.sync`, confirm the id, then delete that row), delete the SQLite file if it is a factory indexer, and restart.
 
@@ -225,6 +226,7 @@ Process killed (signal 9)
 Error: Table already exists
 Error: Column type mismatch
 Error: Cannot insert NULL into NOT NULL column
+Error: Unknown field found while parsing JSONEachRow format
 ```
 
 **Fix:**
@@ -233,7 +235,7 @@ Error: Cannot insert NULL into NOT NULL column
    docker exec clickhouse clickhouse-client \
      --query "DROP TABLE IF EXISTS pipes.table_name"
    ```
-2. Verify schema matches data types (addresses = String, amounts = Float64, block numbers = UInt64, timestamps = DateTime(3))
+2. Verify schema matches data types (addresses = `String`, amounts = `Float64`/`Decimal`/`UInt256`, block numbers = `UInt64`, timestamps = `DateTime` in CLI 1.0.0). CLI 1.0.0 sets `input_format_skip_unknown_fields: 0`, so extra or misspelled keys in insert rows fail loudly until the row shape matches the table schema.
 3. Clear the affected pipe's data and confirmed cursor row for a fresh start:
    ```bash
    docker exec clickhouse clickhouse-client \
@@ -252,7 +254,7 @@ Error: Cannot insert NULL into NOT NULL column
    cd <project-folder>
    npm run dev
    ```
-2. Verify `Resuming from X` log line shows a block near where it crashed
+2. Verify `Resuming indexing from block N` log line shows a block near where it crashed
 3. If data looks corrupted, drop this pipe's data tables, delete its cursor row from `<db>.sync`, and start fresh. Drop the whole `sync` table only on a database that holds this one pipe
 
 ## Error Pattern 9: Node.js Version Compatibility Issues
@@ -330,19 +332,19 @@ TypeError: evmDecoder is not a function
 SyntaxError: The requested module '@subsquid/pipes/evm' does not provide an export named 'evmPortalSource'
 ```
 
-**Diagnosis:** the project pins the floating `"alpha"` dist-tag (the old alpha CLI's default), which resolves to `1.0.0-alpha.25` as of 2026-11-11 (`npm view @subsquid/pipes dist-tags --json`). That version already carries the beta-line renames: `evmDecoder` → `evmEventDecoder`, the `evmPortalSource`/`solanaPortalSource`/`hyperliquidFillsPortalSource` aliases removed (only `*PortalStream` remain), `evmPortalMockStream` → `mockEvmPortalStream` (itself deprecated since beta.9 in favour of `mockPortal({ blocks })`), `batchForInsert`/`chunk` → `chunkForInsert`, and query methods such as `addLog` → `addLogRequest`. Confirm with:
+**Diagnosis:** the project pins the floating `"alpha"` dist-tag or an older prerelease range (as of 2026-12-11, `latest` is `1.0.0`; `npm view @subsquid/pipes dist-tags --json`). The `1.0.0` API uses `evmEventDecoder`, `*PortalStream`, `ChainStreamOptions<Out>`, `mockPortal({ blocks })` (removed `mockEvmPortalStream` and `finalizedMockPortal`), `chunkForInsert`, and `add*Request` query methods. Confirm with:
 ```bash
 npm ls @subsquid/pipes        # installed version
 grep '"@subsquid/pipes"' package.json   # "alpha" = floating tag
 ```
 
 **Fix (pick one):**
-1. **Migrate (recommended):** rename the imports/calls to the current names (see [SDK_FEATURES.md](SDK_FEATURES.md#renamed-in-the-beta-line)) and pin `"@subsquid/pipes": "^1.0.0-beta.10"`, the range the current CLI generates.
+1. **Migrate (recommended):** rename imports/calls to `1.0.0` names (see [SDK_FEATURES.md](SDK_FEATURES.md#renamed-in-the-beta-line)) and pin `"@subsquid/pipes": "1.0.0"`.
 2. **Freeze:** pin the exact version the code was written for, e.g. `"@subsquid/pipes": "1.0.0-alpha.16"`, and migrate later.
 
 ## Error Pattern 12: Coded SDK Errors
 
-SDK errors carry a code and a `See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/<code>` line. The full list is `docs/errors.md` in the SDK repository; the code ranges are in [SDK_FEATURES.md](SDK_FEATURES.md#typed-error-system). The entries below are the checks added between beta.7 and beta.11. Most fire at startup, before any data is written, on configurations that earlier versions ran with wrong results.
+SDK errors carry a code (**102 codes** across `E0001`–`E3002`, checked 2026-12-11 at <https://docs.sqd.dev/en/sdk/pipes-sdk/reference/errors>) and a `See: https://docs.sqd.dev/en/sdk/pipes-sdk/errors/<code>` line. Code bands are in [SDK_FEATURES.md](SDK_FEATURES.md#typed-error-system). Most checks below fire at startup before any data is written.
 
 ### E0003: Solana instruction decoder configuration
 
@@ -370,6 +372,16 @@ Events "a" and "b" can match the same log: Transfer(address,address,uint256), to
 
 **Fix:** put each overlapping filter in its own `evmEventDecoder()` under its own `outputs` key; every output then receives all the logs its filter matches. Two entries stay legal when they cannot collide: ERC-20 and ERC-721 `Transfer` (different indexed-parameter count), or `{ from: ALICE }` and `{ from: BOB }` on the same event.
 
+### E0006: Factory store missing blocks up to resume cursor
+
+**Cause:** a `contractFactory` decoder resumed from a saved target cursor, but its SQLite factory store does not hold factory events up to that cursor (e.g. the SQLite file was deleted, moved, or placed on ephemeral container storage). Continuing would silently miss events from child contracts created in the missing blocks.
+
+**Fix:** restore the factory SQLite file onto a persistent volume (CLI 1.0.0 stores it in `./data/`), or reset both the target data/cursor and the factory store and re-index from the factory deployment block.
+
+### E1003 after a deep fork
+
+A fork never rolls back finalized data. When no block the target retained above the persisted finalized block is on the canonical chain, `resolveFork()` returns nothing and the pipe stops with `E1003`. Restarting repeats the same failure. Index again from a block below the fork; for the BigQuery target follow [Manual rewind](BIGQUERY_TARGET.md#manual-rewind).
+
 ### E1006: Portal delivered a block out of order
 
 **Symptoms:**
@@ -382,32 +394,57 @@ The portal delivered block 20,999,990, below the requested start 21,000,000.
 
 **Fix:** nothing in your code. Restart; the pipe resumes from its persisted cursor. If it repeats, report it against the portal with the dataset name and block number.
 
-### E1003 after a deep fork
+### E1008: EVM block failed schema validation
 
-A fork never rolls back finalized data (beta.9+). When no block the target retained above the persisted finalized block is on the canonical chain, `resolveFork()` returns nothing and the pipe stops with E1003. Restarting repeats the same failure. Index again from a block below the fork; for the BigQuery target follow [Manual rewind](BIGQUERY_TARGET.md#manual-rewind).
+**Cause:** a received block has a field (often `transaction.effectiveGasPrice: null` or `transaction.type: null`) that violates the strict EVM schema. Built-in presets apply automatically only to literal Portal URLs in `evmSchemaDatasets` (`arbitrum-one`, `cronos-mainnet`, `etherlink-mainnet`, `etherlink-shadownet`, `hedera-mainnet`, `mantle-mainnet`, `metis-mainnet`), not to proxy URLs or RPC sources.
 
-### E2321: Parquet directory holds another pipe's state
+**Fix:** copy the `schema` rule printed in the `E1008` message (or pass a preset such as `schema: evmSchemas.mantle`) into `evmPortalStream` / `evmStream`; see [SDK_FEATURES.md](SDK_FEATURES.md#evm-schema-rules--chain-presets).
 
-**Symptom:**
-```
-Parquet output directory './out' holds another pipe's state (_sqd_parquet_state.other.json), but this pipe's state file is '_sqd_parquet_state.my-pipe.json'.
-```
+### E2012: ClickHouse 26.8+ sync table timestamps
 
-**Cause:** the `dir` contains a state file under another key: another pipe's `_sqd_parquet_state.<id>.json`, or an id-less `_sqd_parquet_state.json` from before pipe ids. Crash recovery deletes files it cannot attribute, so two pipes in one directory would delete each other's output. The check runs at startup before any file is touched.
+**Cause:** ClickHouse `26.8+` parses numeric JSON values sent to `DateTime64` as seconds instead of milliseconds. Opening an existing `sync` table written by a pre-beta.12 SDK triggers `E2012` at startup because stored timestamps would be misread.
 
-**Fix:** give each pipe its own `dir`. `settings.id` names the state file and does not let pipes share a directory. If the foreign file is this pipe's own state (the pipe `id` changed, or the state predates pipe ids), stop the pipe and rename the file to the name in the message to resume from it.
+**Fix:** follow the repair SQL printed in the `E2012` docs page (`https://docs.sqd.dev/en/sdk/pipes-sdk/errors/E2012`) to normalize the sync table timestamps before restarting on `1.0.0`, or re-index into a clean table/database if acceptable.
+
+### E2109–E2113: Drizzle snapshot schema evolution
+
+**Cause:** Postgres `drizzleTarget` automatically adds/drops columns on `<table>__snapshots` when your Drizzle table changes, but stops with an error when the change cannot be evolved safely: `E2109` (primary key changed while undo rows exist), `E2110` (rollback cannot restore a `NOT NULL` column missing from before-images), `E2111` (a column disappeared and a new one appeared at the same time — ambiguous rename vs drop+add), `E2112` (snapshot table name collides with a non-snapshot table), `E2113` (Drizzle schema is stale relative to the tracked table). Also ensure the database role owns `<table>__snapshots` and `drizzle.config.ts` includes `tablesFilter: ['!sync', '!*__snapshots']`.
+
+**Fix:** apply schema changes with `db:generate` + `db:migrate` (never `db:push`), separate renames/column-type changes or drain unfinalized undo snapshots first, and align your Drizzle schema with the database before restarting.
+
+### E2321–E2322: Parquet directory state conflict or orphaned files
+
+**Symptoms:**
+- `E2321`: `Parquet output directory './out' holds another pipe's state (_sqd_parquet_state.other.json), ...`
+- `E2322`: directory contains published `.parquet` files with no state file accounting for them.
+
+**Cause:** one `dir` belongs to one pipe. `E2321` fires when another pipe's state file (or a legacy id-less `_sqd_parquet_state.json`) sits in `dir`; `E2322` fires when the state file was lost while published data files remain. Both checks run before any file is touched.
+
+**Fix:** give each pipe its own `dir`. For a renamed pipe `id` (`E2321`), stop the pipe and rename the state file to the name in the error message. For `E2322`, restore the lost state file or move/clear the orphaned `.parquet` files before restarting cold.
 
 ### E2411: Pub/Sub state schema mismatch
 
-**Cause:** the SQLite state file was written by an SDK version whose state schema the installed version cannot open. A schema 3 file from `1.0.0-beta.4` migrates in place and is refused only while its outbox still holds signal operations, which later versions cannot publish.
+**Cause:** the SQLite state file was written by an SDK version whose state schema the installed version cannot open. A schema 3 file from `1.0.0-beta.4` migrates in place once its outbox has no pending signal operations.
 
-**Fix:** for a beta.4 file, run beta.4 until the outbox drains, then upgrade. For any other version, run the SDK version that wrote the file, or start with fresh state under a fresh `namespace` and re-bootstrap consumers. Do not delete the state file of a namespace that has published: the sequence restarts and BigQuery ignores the lower sequence numbers.
+**Fix:** for a beta.4 file, run beta.4 until the outbox drains, then upgrade. For any other version, run the SDK version that wrote the file, or start with fresh state under a fresh `namespace` with `allowColdStart: true` (remove `allowColdStart` once published) and re-bootstrap downstream consumers. Do not delete the state file of a namespace that has already published.
 
 ### E2426: Pub/Sub state write failed
 
 **Cause:** a write to the state file failed because its volume is full, gone, unreadable or remounted read-only. The transaction was rolled back. The message says whether the batch had already been published, which tells you whether consumers will see a redelivery.
 
 **Fix:** free space or repair the volume, then restart. Keep the state file on a persistent volume sized for the outbox backlog, never on ephemeral container storage.
+
+### E2428–E2429: Pub/Sub `sequenceBarrier` violation
+
+**Cause:** with `sequenceBarrier: true` (the default), a producer can publish to only one topic (`E2428`) and operations within a batch cannot step backwards in block order across multiple routes (`E2429`).
+
+**Fix:** merge streams into a single route's `map`, or set `sequenceBarrier: false` when downstream consumers do not require gap-free sequence numbers.
+
+### E3001–E3002: Graceful shutdown stopped or timed out
+
+**Cause:** `pipeTo()` installs `SIGTERM`/`SIGINT` handlers by default. `E3001` (`PipelineStoppedError`) means a signal stopped the pipe cleanly; `E3002` (`PipelineShutdownTimeoutError`) means draining/cleanup exceeded `shutdown.timeout` (default `30s`).
+
+**Fix:** catch `instanceof PipelineStoppedError` around `await stream.pipeTo(...)` so process exit code is `0` (CLI 1.0.0 templates do this automatically). For `E3002`, increase `shutdown.timeout` (while keeping it below Docker's `stop_grace_period` / orchestrator `SIGKILL` grace period) or speed up `onData` / `onShutdown`. See [SDK_FEATURES.md](SDK_FEATURES.md#graceful-shutdown).
 
 ## Prevention Tips
 
