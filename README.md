@@ -1,6 +1,8 @@
 # SQD Portal MCP Server
 
 [![SQD Portal MCP server](https://glama.ai/mcp/servers/subsquid-labs/portal-mcp-server/badges/score.svg)](https://glama.ai/mcp/servers/subsquid-labs/portal-mcp-server)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-subsquid-labs-portal-mcp-server-c9b6f62a/badge.svg)](https://www.tensorblock.co/mcp/servers/github-subsquid-labs-portal-mcp-server-c9b6f62a)
+
 
 An MCP server that answers blockchain questions from [SQD Portal](https://portal.sqd.dev) data: transactions, logs, traces, token transfers, wallets, analytics, time series, and candles across EVM, Solana, Bitcoin, Substrate, Hyperliquid, and Tron networks, with an optional in-host Explorer.
 
